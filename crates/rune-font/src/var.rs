@@ -136,7 +136,8 @@ impl<'a> Fvar<'a> {
         let axis_size = u16_at(data, 10).ok_or(err)?;
         let instance_count = u16_at(data, 12).ok_or(err)?;
         let instance_size = u16_at(data, 14).ok_or(err)?;
-        if axis_size < 20 {
+        const MAX_FVAR_AXES: u16 = 256;
+        if axis_size < 20 || axis_count > MAX_FVAR_AXES {
             return Err(err);
         }
         let min_inst = 4usize
