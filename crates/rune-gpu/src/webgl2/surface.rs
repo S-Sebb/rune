@@ -26,17 +26,19 @@ enum GlCanvas {
 }
 
 impl GlCanvas {
-    fn set_size(&self, width: u32, height: u32) {
+    fn set_size(&self, width: u32, height: u32) -> bool {
         match self {
             Self::Html(c) => {
                 let (uw, uh) = canvas_dimension_updates((c.width(), c.height()), (width, height));
                 if uw { c.set_width(width); }
                 if uh { c.set_height(height); }
+                uw || uh
             }
             Self::Offscreen(c) => {
                 let (uw, uh) = canvas_dimension_updates((c.width(), c.height()), (width, height));
                 if uw { c.set_width(width); }
                 if uh { c.set_height(height); }
+                uw || uh
             }
         }
     }
@@ -50,11 +52,13 @@ struct GlSwapchain {
     usage: TextureUsages,
     alpha_mode: CompositeAlphaMode,
     texture: WebGlTexture,
+    fbo_id: u64,
     fbo: WebGlFramebuffer,
 }
 
 impl Drop for GlSwapchain {
     fn drop(&mut self) {
+        self.ctx.state_cache.borrow_mut().invalidate_framebuffer(self.fbo_id);
         self.ctx.gl.delete_framebuffer(Some(&self.fbo));
         self.ctx.gl.delete_texture(Some(&self.texture));
     }
@@ -67,6 +71,7 @@ pub struct GlSurfaceTexture {
     pub suboptimal: bool,
     pub(crate) ctx: Rc<GlContext>,
     pub(crate) swapchain_tex: WebGlTexture,
+    pub(crate) swapchain_fbo_id: u64,
     pub(crate) swapchain_fbo: WebGlFramebuffer,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -109,7 +114,9 @@ impl GlSurfaceTexture {
         if self.format.is_srgb() {
             if let Some((prog, opaque_loc)) = self.ctx.ensure_srgb_present_program() {
                 ran_srgb_draw = true;
-                gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
+                if self.ctx.state_cache.borrow_mut().need_draw_framebuffer(0) {
+                    gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
+                }
                 gl.viewport(0, 0, w, h);
                 gl.disable(Gl::DEPTH_TEST);
                 gl.disable(Gl::STENCIL_TEST);
@@ -130,8 +137,15 @@ impl GlSurfaceTexture {
                 gl.bind_vertex_array(None);
             }
         } else {
-            gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(&self.swapchain_fbo));
-            gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
+            {
+                let mut cache = self.ctx.state_cache.borrow_mut();
+                if cache.need_read_framebuffer(self.swapchain_fbo_id) {
+                    gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(&self.swapchain_fbo));
+                }
+                if cache.need_draw_framebuffer(0) {
+                    gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
+                }
+            }
             gl.blit_framebuffer(
                 0,
                 h,
@@ -144,16 +158,17 @@ impl GlSurfaceTexture {
                 Gl::COLOR_BUFFER_BIT,
                 Gl::NEAREST,
             );
-            gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
+            if self.ctx.state_cache.borrow_mut().need_read_framebuffer(0) {
+                gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
+            }
             if self.alpha_mode == CompositeAlphaMode::Opaque {
                 // Guarantee opaque canvas alpha so translucent pixels never bleed the HTML page
-                // through an opaque-configured WebGL2 surface.
+                // through an opaque-configured WebGL2 surface. `DRAW_FRAMEBUFFER` is already `0`.
                 gl.color_mask(false, false, false, true);
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.clear(Gl::COLOR_BUFFER_BIT);
                 gl.color_mask(true, true, true, true);
             }
-            gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
         }
         self.ctx.state_cache.borrow_mut().note_after_present(ran_srgb_draw);
 
@@ -309,10 +324,14 @@ impl<'window> GlSurface<'window> {
         self.last_configure_error.set(None);
         let w = config.width.max(1);
         let h = config.height.max(1);
-        self.canvas.set_size(w, h);
+        let resized = self.canvas.set_size(w, h);
+        if resized {
+            device.ctx.state_cache.borrow_mut().invalidate_framebuffers();
+        }
 
         if device.is_lost() {
             *self.swapchain.borrow_mut() = None;
+            device.ctx.state_cache.borrow_mut().invalidate_framebuffers();
             self.last_configure_error.set(Some("WebGL2 context is lost".into()));
             return;
         }
@@ -362,7 +381,10 @@ impl<'window> GlSurface<'window> {
         gl.bind_texture(Gl::TEXTURE_2D, None);
         device.ctx.state_cache.borrow_mut().note_external_texture_unbound(Gl::TEXTURE_2D);
 
-        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fbo));
+        let fbo_id = device.ctx.alloc_resource_id();
+        if device.ctx.state_cache.borrow_mut().need_framebuffer(fbo_id) {
+            gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fbo));
+        }
         gl.framebuffer_texture_2d(
             Gl::FRAMEBUFFER,
             Gl::COLOR_ATTACHMENT0,
@@ -371,8 +393,11 @@ impl<'window> GlSurface<'window> {
             0,
         );
         let status = gl.check_framebuffer_status(Gl::FRAMEBUFFER);
-        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+        if device.ctx.state_cache.borrow_mut().need_framebuffer(0) {
+            gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+        }
         if status != Gl::FRAMEBUFFER_COMPLETE {
+            device.ctx.state_cache.borrow_mut().invalidate_framebuffer(fbo_id);
             gl.delete_framebuffer(Some(&fbo));
             gl.delete_texture(Some(&texture));
             let msg = format!(
@@ -385,6 +410,7 @@ impl<'window> GlSurface<'window> {
         }
 
         if config.format.is_srgb() && device.ctx.ensure_srgb_present_program().is_none() {
+            device.ctx.state_cache.borrow_mut().invalidate_framebuffer(fbo_id);
             gl.delete_framebuffer(Some(&fbo));
             gl.delete_texture(Some(&texture));
             self.last_configure_error
@@ -400,6 +426,7 @@ impl<'window> GlSurface<'window> {
             usage: config.usage,
             alpha_mode: config.alpha_mode,
             texture,
+            fbo_id,
             fbo,
         }));
     }
@@ -434,6 +461,7 @@ impl<'window> GlSurface<'window> {
         let texture = GlTexture::from_swapchain(
             Rc::clone(&sc.ctx),
             sc.texture.clone(),
+            sc.fbo_id,
             sc.fbo.clone(),
             Extent3d {
                 width: sc.width,
@@ -449,6 +477,7 @@ impl<'window> GlSurface<'window> {
             suboptimal: false,
             ctx: Rc::clone(&sc.ctx),
             swapchain_tex: sc.texture.clone(),
+            swapchain_fbo_id: sc.fbo_id,
             swapchain_fbo: sc.fbo.clone(),
             width: sc.width,
             height: sc.height,

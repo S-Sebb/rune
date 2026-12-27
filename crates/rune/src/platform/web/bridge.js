@@ -850,7 +850,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
         fullScreen: false,
-        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, activeTouchIds: new Set(), activePointerIds: new Set(), a11yTouchId: null,
+        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], wheelMetaSeq: 0, touchHoldConfirm: null, activeTouchId: null, activeTouchIds: new Set(), activePointerIds: new Set(), a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, forwardedWheelSource: null, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false, wheelUsed: null,
@@ -4429,7 +4429,12 @@ export function takeWheelMeta(h, expectedDeltaX, expectedDeltaY, out) {
     let matchIdx = -1;
     for (let i = 0; i < queue.length; i++) {
         const entry = queue[i];
-        if (!entry.reached && entry.event?.eventPhase === 0) {
+        // Evict any unreached entry whose DOM dispatch has already ended (explicitly
+        // `eventPhase === 0`, or an older unreached entry superseded by a later queued event
+        // without an active `eventPhase > 0`).
+        if (!entry.reached
+            && (entry.event?.eventPhase === 0
+                || (i + 1 < queue.length && !(entry.event?.eventPhase > 0)))) {
             entry.reached = true;
             clearWheelMetaEntry(entry);
             queue.splice(i, 1);
@@ -4756,6 +4761,7 @@ function clearWheelMetaEntry(entry) {
 }
 
 function removeWheelMetaEntry(h, entry) {
+    if (!entry || entry.reached) return;
     clearWheelMetaEntry(entry);
     const queue = h?.wheelMetaQueue;
     if (!queue) return;
@@ -4804,21 +4810,33 @@ function recordWheelMeta(h, sourceEvent, dispatchEvent = sourceEvent) {
             clearWheelMetaEntry(dropped);
         }
     }
-    const entry = { mode, dx, dy, wdx, wdy, reached: false, event: dispatchEvent, timer: 0 };
+    const seq = (h.wheelMetaSeq = (h.wheelMetaSeq || 0) + 1);
+    const entry = { seq, mode, dx, dy, wdx, wdy, reached: false, event: dispatchEvent, timer: 0 };
     queue.push(entry);
+    const scheduleDeferredEvict = (retriesLeft) => {
+        entry.timer = setTimeout(() => {
+            entry.timer = 0;
+            if (entry.reached) {
+                entry.event = null;
+                return;
+            }
+            if (entry.event?.eventPhase > 0 && retriesLeft > 0) {
+                scheduleDeferredEvict(retriesLeft - 1);
+                return;
+            }
+            removeWheelMetaEntry(h, entry);
+        }, 0);
+    };
     queueMicrotask(() => {
         if (entry.reached) {
             entry.event = null;
             return;
         }
         // Real browsers run a per-listener microtask checkpoint between capture and bubble on
-        // trusted DOM events while `event.eventPhase > 0`; defer eviction until after dispatch.
+        // trusted DOM events while `event.eventPhase > 0`; defer eviction until after dispatch
+        // so high-refresh (165 Hz) wheel events are never evicted before winit's bubble listener.
         if (entry.event?.eventPhase > 0) {
-            entry.timer = setTimeout(() => {
-                entry.timer = 0;
-                if (!entry.reached) removeWheelMetaEntry(h, entry);
-                else entry.event = null;
-            }, 0);
+            scheduleDeferredEvict(2);
             return;
         }
         removeWheelMetaEntry(h, entry);
@@ -4860,9 +4878,19 @@ function forwardWheelToCanvas(h, event, rect) {
         ? new WheelEvent('wheel', init)
         : Object.assign({ type: 'wheel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
     pinCanvasOffset(h.canvas, forwarded, init.clientX, init.clientY, rect);
-    // Stash the original event so the canvas capture listener records its legacy
-    // `wheelDeltaX` / `wheelDeltaY` (which `new WheelEvent(...)` omits) and runs the same
-    // capture -> bubble reachability lifecycle as direct canvas wheels.
+    // Copy legacy `wheelDeltaX`/`wheelDeltaY` (and `wheelDelta`) onto the synthetic `WheelEvent`
+    // via `Object.defineProperty` (mirroring `pinCanvasOffset`) so forwarded events never lose
+    // or invert `wheelDelta` even if inspected directly, while also stashing the original event
+    // so absent legacy fields remain `NaN` in `recordWheelMeta`.
+    if (typeof event.wheelDeltaX === 'number' && Number.isFinite(event.wheelDeltaX)) {
+        Object.defineProperty(forwarded, 'wheelDeltaX', { value: event.wheelDeltaX, configurable: true });
+    }
+    if (typeof event.wheelDeltaY === 'number' && Number.isFinite(event.wheelDeltaY)) {
+        Object.defineProperty(forwarded, 'wheelDeltaY', { value: event.wheelDeltaY, configurable: true });
+    }
+    if (typeof event.wheelDelta === 'number' && Number.isFinite(event.wheelDelta)) {
+        Object.defineProperty(forwarded, 'wheelDelta', { value: event.wheelDelta, configurable: true });
+    }
     h.forwarding = true;
     h.forwardedWheelSource = event;
     let notCancelled;
@@ -7161,8 +7189,14 @@ function ensureWebImagesLayer(h) {
     return layer;
 }
 
+const WEB_IMAGE_CLIP_BASE_CSS = 'position:absolute;left:0;top:0;overflow:hidden;pointer-events:none;will-change:transform;contain:layout style;';
+const WEB_IMAGE_IMG_BASE_CSS = 'position:absolute;left:0;top:0;display:block;margin:0;padding:0;border:0;max-width:none;max-height:none;transform-origin:0 0;pointer-events:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;will-change:transform;contain:layout style;';
+
 // Synchronizes display-only cross-origin `<img>` elements (`El::web_image`, `El::web_image_fit`)
 // with Rune's per-frame layout and nested clips without setting `crossOrigin` or reading pixels.
+// Static CSS is written once on node creation and scrolling moves clips and `<img>` strictly via
+// cached `style.transform` (`translate3d` / `matrix`) with zero `style.cssText` thrashing or
+// Layout reflows.
 export function syncWebImages(h, json) {
     if (h.disposed) return;
     const items = json ? JSON.parse(json) : [];
@@ -7188,7 +7222,23 @@ export function syncWebImages(h, json) {
             img.draggable = false;
             img.setAttribute('aria-hidden', 'true');
             img.setAttribute('data-rune-web-image', item.id);
-            entry = { img, clips: [], url: '' };
+            img.style.cssText = WEB_IMAGE_IMG_BASE_CSS;
+            entry = {
+                img,
+                clips: [],
+                clipCache: [],
+                url: '',
+                imgCache: {
+                    transform: '',
+                    w: Number.NaN,
+                    h: Number.NaN,
+                    fit: '',
+                    pos: '',
+                    rad: '',
+                    pixelated: '',
+                    opacity: '',
+                },
+            };
             h.webImageNodes.set(item.id, entry);
         }
         const specs = [];
@@ -7197,8 +7247,12 @@ export function syncWebImages(h, json) {
             for (const rc of item.rc) specs.push(rc);
         }
         const dropped = entry.clips.length > specs.length ? entry.clips.splice(specs.length) : [];
+        if (entry.clipCache.length > specs.length) entry.clipCache.splice(specs.length);
         while (entry.clips.length < specs.length) {
-            entry.clips.push(document.createElement('div'));
+            const clipEl = document.createElement('div');
+            clipEl.style.cssText = WEB_IMAGE_CLIP_BASE_CSS;
+            entry.clips.push(clipEl);
+            entry.clipCache.push({ transform: '', w: Number.NaN, h: Number.NaN, rad: '' });
         }
         const rootEl = entry.clips.length > 0 ? entry.clips[0] : entry.img;
         if (cursor === rootEl) {
@@ -7222,9 +7276,25 @@ export function syncWebImages(h, json) {
         for (let k = 0; k < specs.length; k++) {
             const [cx, cy, cw, ch, tl, tr, br, bl] = specs[k];
             const el = entry.clips[k];
-            let css = `position:absolute;left:${cx - ox}px;top:${cy - oy}px;width:${cw}px;height:${ch}px;overflow:hidden;pointer-events:none;`;
-            if (tl || tr || br || bl) css += `border-radius:${tl}px ${tr}px ${br}px ${bl}px;`;
-            if (el.style.cssText !== css) el.style.cssText = css;
+            const cc = entry.clipCache[k];
+            const transform = `translate3d(${cx - ox}px,${cy - oy}px,0)`;
+            if (cc.transform !== transform) {
+                cc.transform = transform;
+                el.style.transform = transform;
+            }
+            if (cc.w !== cw) {
+                cc.w = cw;
+                el.style.width = `${cw}px`;
+            }
+            if (cc.h !== ch) {
+                cc.h = ch;
+                el.style.height = `${ch}px`;
+            }
+            const rad = (tl || tr || br || bl) ? `${tl}px ${tr}px ${br}px ${bl}px` : '';
+            if (cc.rad !== rad) {
+                cc.rad = rad;
+                el.style.borderRadius = rad;
+            }
             ox = cx;
             oy = cy;
         }
@@ -7233,16 +7303,48 @@ export function syncWebImages(h, json) {
             entry.img.src = item.u;
         }
         const [x, y, w, hPx] = item.r;
+        const ic = entry.imgCache;
+        const imgStyle = entry.img.style;
+        const transform = item.m
+            ? `matrix(${item.m[0]},${item.m[1]},${item.m[2]},${item.m[3]},${item.m[4] - ox},${item.m[5] - oy})`
+            : `translate3d(${x - ox}px,${y - oy}px,0)`;
+        if (ic.transform !== transform) {
+            ic.transform = transform;
+            imgStyle.transform = transform;
+        }
+        if (ic.w !== w) {
+            ic.w = w;
+            imgStyle.width = `${w}px`;
+        }
+        if (ic.h !== hPx) {
+            ic.h = hPx;
+            imgStyle.height = `${hPx}px`;
+        }
         const fit = item.f ?? 'fill';
+        if (ic.fit !== fit) {
+            ic.fit = fit;
+            imgStyle.objectFit = fit;
+        }
         const pos = item.p ?? '50% 50%';
-        let css = item.m
-            ? `position:absolute;left:0;top:0;width:${w}px;height:${hPx}px;transform-origin:0 0;transform:matrix(${item.m[0]},${item.m[1]},${item.m[2]},${item.m[3]},${item.m[4] - ox},${item.m[5] - oy});`
-            : `position:absolute;left:${x - ox}px;top:${y - oy}px;width:${w}px;height:${hPx}px;`;
-        css += `display:block;margin:0;padding:0;border:0;max-width:none;max-height:none;object-fit:${fit};object-position:${pos};pointer-events:none;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;`;
-        if (item.rad) css += `border-radius:${item.rad[0]}px ${item.rad[1]}px ${item.rad[2]}px ${item.rad[3]}px;`;
-        if (item.n) css += 'image-rendering:pixelated;';
-        if (item.o !== undefined) css += `opacity:${item.o};`;
-        if (entry.img.style.cssText !== css) entry.img.style.cssText = css;
+        if (ic.pos !== pos) {
+            ic.pos = pos;
+            imgStyle.objectPosition = pos;
+        }
+        const rad = item.rad ? `${item.rad[0]}px ${item.rad[1]}px ${item.rad[2]}px ${item.rad[3]}px` : '';
+        if (ic.rad !== rad) {
+            ic.rad = rad;
+            imgStyle.borderRadius = rad;
+        }
+        const pixelated = item.n ? 'pixelated' : '';
+        if (ic.pixelated !== pixelated) {
+            ic.pixelated = pixelated;
+            imgStyle.imageRendering = pixelated;
+        }
+        const opacity = item.o !== undefined ? String(item.o) : '';
+        if (ic.opacity !== opacity) {
+            ic.opacity = opacity;
+            imgStyle.opacity = opacity;
+        }
     }
     for (const [id, entry] of h.webImageNodes) {
         if (!seen.has(id)) {

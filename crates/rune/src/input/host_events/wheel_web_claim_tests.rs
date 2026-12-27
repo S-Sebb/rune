@@ -113,15 +113,15 @@ fn web_horizontal_scroller_holds_claim_across_mid_swipe_edge_hit_and_respects_ov
         rt
     };
 
-    // Start at x = 15, swipe left past 0.0 mid-gesture: both events stay claimed so hitting 0.0
+    // Start at x = 16, swipe left past 0.0 mid-gesture: both events stay claimed so hitting 0.0
     // mid-swipe never triggers accidental browser Back navigation.
     let mut auto_rt = make_rt(OverscrollBehavior::Auto);
-    let scroll_right = web_px(15.0, 0.0, Some(-45.0), Some(0.0));
+    let scroll_right = web_px(16.0, 0.0, Some(-48.0), Some(0.0));
     assert_eq!(web_wheel(auto_rt.core_mut(), scroll_right, false, false), (true, Some(true)));
-    assert!((scroll_offset(&auto_rt, "strip").1 - 15.0).abs() < 1e-3);
+    assert!((scroll_offset(&auto_rt, "strip").1 - 16.0).abs() < 1e-3);
 
     auto_rt.frame(0.2);
-    let swipe_to_edge = web_px(-20.0, 0.0, Some(60.0), Some(0.0));
+    let swipe_to_edge = web_px(-18.0, 0.0, Some(54.0), Some(0.0));
     assert_eq!(web_wheel(auto_rt.core_mut(), swipe_to_edge, false, false), (true, Some(true)));
     assert_eq!(scroll_offset(&auto_rt, "strip").1, 0.0);
 
@@ -133,7 +133,7 @@ fn web_horizontal_scroller_holds_claim_across_mid_swipe_edge_hit_and_respects_ov
     assert_eq!(scroll_offset(&auto_rt, "strip"), (0.0, 0.0));
 
     auto_rt.frame(DT);
-    let continue_past_edge = web_px(-20.0, 0.0, Some(60.0), Some(0.0));
+    let continue_past_edge = web_px(-18.0, 0.0, Some(54.0), Some(0.0));
     assert_eq!(web_wheel(auto_rt.core_mut(), continue_past_edge, false, false), (true, Some(true)));
 
     // pointer_leave() triggers wheel_lost(), clearing the latched Claimed state immediately

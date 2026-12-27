@@ -747,6 +747,22 @@ impl Renderer {
 
     /// Advances the async primary-shader check and returns the rejection reason if the browser
     /// rejected the uber shader or pipeline.
+    /// Pre-compiles and caches the retained-damage fullscreen blit pipelines (`DamageBlit` and
+    /// `DamageOffsetBlit`) for this renderer's primary format in `DevicePipelineCache` so the
+    /// first partial-damage or scroll-blit frame never compiles shaders mid-scroll.
+    #[doc(hidden)]
+    pub fn prewarm_damage_blit_pipelines(&self, device: &rune_gpu::Device) {
+        #[cfg(any(feature = "partial-damage", test))]
+        {
+            drop(crate::damaged::retained::Blit::new(device, self.format));
+            drop(crate::damaged::retained::OffsetBlit::new(device, self.format));
+        }
+        #[cfg(not(any(feature = "partial-damage", test)))]
+        {
+            let _ = device;
+        }
+    }
+
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn poll_uber_check(&mut self) -> Option<String> {
         if let Some(event) = self.uber_check.answered()
@@ -772,6 +788,17 @@ pub fn choose_pipeline_cache(enabled: bool) -> bool {
     PIPELINE_CACHE_ENABLED.swap(enabled, std::sync::atomic::Ordering::AcqRel) != enabled
 }
 
+/// Optional auxiliary shader group for staggered WebGL2 warm-up so failures in one optional group
+/// (e.g. retained-damage blit) stay isolated from unrelated groups (e.g. compact glyphs).
+#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebGlAuxKind {
+    Primary,
+    CompactGlyph,
+    DamageBlit,
+}
+
 /// Built-in WGSL shader stage pair for staggered WebGL2 warm-up when
 /// `KHR_parallel_shader_compile` is unavailable (e.g. Linux Firefox / Zen Browser).
 #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
@@ -783,10 +810,13 @@ pub struct WebGlWarmProgramSpec {
     pub vs_entry: &'static str,
     pub fs_entry: &'static str,
     pub required: bool,
+    pub kind: WebGlAuxKind,
 }
 
 /// Core WebGL2 shader programs required by `Renderer::try_new` and Frame 1 (`primary`, optional
-/// `fallback` Classic uber when Windfoil is primary, plus auxiliary compact glyph shaders).
+/// `fallback` Classic uber when Windfoil is primary, plus auxiliary compact glyph and
+/// retained-damage blit shaders; `FillPass` shares Windfoil's `(vs, fs)` program via
+/// `GlContext::program_cache`).
 #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
 #[doc(hidden)]
 pub struct WebGlWarmPlan {
@@ -811,6 +841,7 @@ pub fn webgl_core_warm_plan(device: &rune_gpu::Device) -> WebGlWarmPlan {
                 vs_entry: "vs_glyph_compact",
                 fs_entry: "fs_glyph_compact",
                 required: false,
+                kind: WebGlAuxKind::CompactGlyph,
             });
             aux.push(WebGlWarmProgramSpec {
                 label: "glyph_compact_unfaded",
@@ -818,6 +849,26 @@ pub fn webgl_core_warm_plan(device: &rune_gpu::Device) -> WebGlWarmPlan {
                 vs_entry: "vs_glyph_compact_unfaded",
                 fs_entry: "fs_glyph_compact_unfaded",
                 required: false,
+                kind: WebGlAuxKind::CompactGlyph,
+            });
+        }
+        #[cfg(feature = "partial-damage")]
+        {
+            aux.push(WebGlWarmProgramSpec {
+                label: "damage blit",
+                wgsl: crate::damaged::BLIT_WGSL,
+                vs_entry: "vs",
+                fs_entry: "fs",
+                required: false,
+                kind: WebGlAuxKind::DamageBlit,
+            });
+            aux.push(WebGlWarmProgramSpec {
+                label: "backdrop blit",
+                wgsl: crate::pass::blit::BACKDROP_BLIT_WGSL,
+                vs_entry: "vs",
+                fs_entry: "fs",
+                required: false,
+                kind: WebGlAuxKind::DamageBlit,
             });
         }
         WebGlWarmPlan {
@@ -827,6 +878,7 @@ pub fn webgl_core_warm_plan(device: &rune_gpu::Device) -> WebGlWarmPlan {
                 vs_entry: "vs",
                 fs_entry: "fs",
                 required: true,
+                kind: WebGlAuxKind::Primary,
             },
             fallback: Some(WebGlWarmProgramSpec {
                 label: "uber (classic)",
@@ -834,6 +886,7 @@ pub fn webgl_core_warm_plan(device: &rune_gpu::Device) -> WebGlWarmPlan {
                 vs_entry: "vs",
                 fs_entry: "fs",
                 required: true,
+                kind: WebGlAuxKind::Primary,
             }),
             aux,
         }
@@ -848,6 +901,7 @@ pub fn webgl_core_warm_plan(device: &rune_gpu::Device) -> WebGlWarmPlan {
                 vs_entry: "vs_glyph_compact_unfaded",
                 fs_entry: "fs_glyph_compact_unfaded",
                 required: true,
+                kind: WebGlAuxKind::CompactGlyph,
             });
         }
         WebGlWarmPlan {
@@ -857,6 +911,7 @@ pub fn webgl_core_warm_plan(device: &rune_gpu::Device) -> WebGlWarmPlan {
                 vs_entry: "vs",
                 fs_entry: "fs",
                 required: true,
+                kind: WebGlAuxKind::Primary,
             },
             fallback: None,
             aux,

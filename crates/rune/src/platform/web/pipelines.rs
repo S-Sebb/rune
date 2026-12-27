@@ -138,16 +138,23 @@ pub(super) async fn warm(
     let diverted = divert(js);
     let mut divert_guard = HookGuard { diverted: &diverted, active: true };
     // Pass 1 (diverted): discover every shader module and pipeline descriptor for ONLY core
-    // `Renderer::try_new` and `CompactGlyphGpu` while `divert` routes every `createRenderPipeline`
-    // to `createRenderPipelineAsync` in parallel and returns a tiny stand-in. Bypass
-    // `DevicePipelineCache` during Pass 1 so stand-ins can never enter it.
+    // `Renderer::try_new`, `CompactGlyphGpu`, `FillPass` (`"atlas fill"`), and retained-damage
+    // blit pipelines (`DamageBlit` / `DamageOffsetBlit`) while `divert` routes every
+    // `createRenderPipeline` to `createRenderPipelineAsync` in parallel and returns a tiny
+    // stand-in. Bypass `DevicePipelineCache` during Pass 1 so stand-ins can never enter it.
     let discovered = crate::render::without_pipeline_cache(|| {
         let renderer = Renderer::try_new(device, format)?;
         let core_end = entries_count(&diverted);
         let compact = discover_optional_group(&diverted, js, || {
             renderer.core.prewarm_compact_glyph_pipeline(device);
         });
-        Ok::<(Renderer, u32, (u32, i32)), String>((renderer, core_end, compact))
+        let fill = discover_optional_group(&diverted, js, || {
+            renderer.core.prewarm_fill_pipeline(device);
+        });
+        let damage_blit = discover_optional_group(&diverted, js, || {
+            renderer.core.prewarm_damage_blit_pipelines(device);
+        });
+        Ok::<_, String>((renderer, core_end, compact, fill, damage_blit))
     });
     // Always settle synchronously so temporary hooks on `device` are removed before awaiting.
     let settled = settle(&diverted);
@@ -155,7 +162,7 @@ pub(super) async fn warm(
     divert_guard.active = false;
     drop(divert_guard);
     // Drop the discovery scaffold (atlases, buffers, stand-in pipelines) immediately before awaiting.
-    let (discovered, core_end, compact) = match discovered {
+    let (discovered, core_end, compact, fill, damage_blit) = match discovered {
         Ok(ok) => ok,
         Err(_) => {
             end_replay(&diverted);
@@ -175,10 +182,10 @@ pub(super) async fn warm(
         end_replay(&diverted);
         return None;
     }
-    // Pass 2 (replay): run `Renderer::try_new` plus `CompactGlyphGpu` (when its async pipelines
-    // and WebGPU error scope succeeded) with `DevicePipelineCache` enabled while
-    // `begin_partial_replay` hands back the exact `GPUShaderModule`s, layouts, and async-compiled
-    // `GPURenderPipeline`s from Pass 1.
+    // Pass 2 (replay): run `Renderer::try_new` plus each optional Phase-1 group (`CompactGlyphGpu`,
+    // `FillPass`, `DamageBlit`/`DamageOffsetBlit`) whose async pipelines and WebGPU error scope
+    // succeeded, with `DevicePipelineCache` enabled while `begin_partial_replay` hands back the
+    // exact `GPUShaderModule`s, layouts, and async-compiled `GPURenderPipeline`s from Pass 1.
     if !begin_partial_replay(&diverted, &pipelines, core_end) {
         end_replay(&diverted);
         return None;
@@ -186,6 +193,13 @@ pub(super) async fn warm(
     let compact_scope_ok = group_scope_ok(&scopes, compact.1);
     let replay_compact = compact_scope_ok && range_ready(&diverted, &pipelines, core_end, compact.0);
     let compact_attempted = compact.0 > core_end || !compact_scope_ok;
+    let fill_scope_ok = group_scope_ok(&scopes, fill.1);
+    let replay_fill =
+        fill.0 > compact.0 && fill_scope_ok && range_ready(&diverted, &pipelines, compact.0, fill.0);
+    let damage_scope_ok = group_scope_ok(&scopes, damage_blit.1);
+    let replay_damage = damage_blit.0 > fill.0
+        && damage_scope_ok
+        && range_ready(&diverted, &pipelines, fill.0, damage_blit.0);
     let replay_guard = HookGuard { diverted: &diverted, active: true };
     let populated = Renderer::try_new(device, format).map(|mut renderer| {
         if replay_compact {
@@ -194,6 +208,12 @@ pub(super) async fn warm(
             }
         } else if compact_attempted {
             renderer.core.mark_compact_glyphs_failed();
+        }
+        if replay_fill {
+            renderer.core.prewarm_fill_pipeline(device);
+        }
+        if replay_damage {
+            renderer.core.prewarm_damage_blit_pipelines(device);
         }
         renderer
     });
@@ -559,10 +579,11 @@ async fn warm_webgl2_staggered(
     }
 
     let plan = crate::render::pipelines::webgl_core_warm_plan(device);
+    use crate::render::pipelines::WebGlAuxKind;
 
     enum SlotRole {
         PrimaryUber,
-        Aux { required: bool },
+        Aux { required: bool, kind: WebGlAuxKind },
         SrgbPresent,
     }
     struct Slot {
@@ -600,6 +621,7 @@ async fn warm_webgl2_staggered(
     }
 
     let mut compact_failed = false;
+    let mut damage_blit_failed = false;
     for aux in &plan.aux {
         match device.webgl2_stage_program(
             aux.label,
@@ -608,13 +630,19 @@ async fn warm_webgl2_staggered(
             aux.wgsl,
             aux.fs_entry,
         ) {
-            Ok(Some(staged)) => push_unique(SlotRole::Aux { required: aux.required }, staged),
+            Ok(Some(staged)) => {
+                push_unique(SlotRole::Aux { required: aux.required, kind: aux.kind }, staged)
+            }
             Ok(None) => {}
             Err(err) => {
                 if aux.required {
                     return WebGlWarm::Failed(err);
                 }
-                compact_failed = true;
+                match aux.kind {
+                    WebGlAuxKind::CompactGlyph => compact_failed = true,
+                    WebGlAuxKind::DamageBlit => damage_blit_failed = true,
+                    WebGlAuxKind::Primary => return WebGlWarm::Failed(err),
+                }
             }
         }
     }
@@ -642,7 +670,12 @@ async fn warm_webgl2_staggered(
                         SlotRole::PrimaryUber if plan.fallback.is_some() => {
                             need_classic_fallback = true;
                         }
-                        SlotRole::Aux { required: false } => compact_failed = true,
+                        SlotRole::Aux { required: false, kind: WebGlAuxKind::CompactGlyph } => {
+                            compact_failed = true;
+                        }
+                        SlotRole::Aux { required: false, kind: WebGlAuxKind::DamageBlit } => {
+                            damage_blit_failed = true;
+                        }
                         _ => return WebGlWarm::Failed(err),
                     }
                 }
@@ -657,7 +690,12 @@ async fn warm_webgl2_staggered(
                         SlotRole::PrimaryUber if plan.fallback.is_some() => {
                             need_classic_fallback = true;
                         }
-                        SlotRole::Aux { required: false } => compact_failed = true,
+                        SlotRole::Aux { required: false, kind: WebGlAuxKind::CompactGlyph } => {
+                            compact_failed = true;
+                        }
+                        SlotRole::Aux { required: false, kind: WebGlAuxKind::DamageBlit } => {
+                            damage_blit_failed = true;
+                        }
                         _ => return WebGlWarm::Failed(err),
                     }
                 }
@@ -672,7 +710,12 @@ async fn warm_webgl2_staggered(
                         SlotRole::PrimaryUber if plan.fallback.is_some() => {
                             need_classic_fallback = true;
                         }
-                        SlotRole::Aux { required: false } => compact_failed = true,
+                        SlotRole::Aux { required: false, kind: WebGlAuxKind::CompactGlyph } => {
+                            compact_failed = true;
+                        }
+                        SlotRole::Aux { required: false, kind: WebGlAuxKind::DamageBlit } => {
+                            damage_blit_failed = true;
+                        }
                         _ => return WebGlWarm::Failed(err),
                     }
                 }
@@ -699,13 +742,18 @@ async fn warm_webgl2_staggered(
                         SlotRole::PrimaryUber if plan.fallback.is_some() => {
                             need_classic_fallback = true;
                         }
-                        SlotRole::Aux { required: false } => compact_failed = true,
+                        SlotRole::Aux { required: false, kind: WebGlAuxKind::CompactGlyph } => {
+                            compact_failed = true;
+                        }
+                        SlotRole::Aux { required: false, kind: WebGlAuxKind::DamageBlit } => {
+                            damage_blit_failed = true;
+                        }
                         SlotRole::PrimaryUber => {
                             return WebGlWarm::Failed(format!(
                                 "the GPU rejected Rune's shader: {err}"
                             ));
                         }
-                        SlotRole::Aux { required: true } | SlotRole::SrgbPresent => {
+                        SlotRole::Aux { .. } | SlotRole::SrgbPresent => {
                             return WebGlWarm::Failed(err);
                         }
                     }
@@ -798,8 +846,87 @@ async fn warm_webgl2_staggered(
     if compact_failed || !renderer.core.prewarm_compact_glyph_pipeline(device) {
         renderer.core.mark_compact_glyphs_failed();
     }
+    renderer.core.prewarm_fill_pipeline(device);
+    if !damage_blit_failed {
+        renderer.core.prewarm_damage_blit_pipelines(device);
+    }
     crate::marks::mark("web.gpu.warmed");
     WebGlWarm::Ready(renderer)
+}
+
+/// Pre-warms `DamageBlit` and `DamageOffsetBlit` on the `KHR_parallel_shader_compile` WebGL2
+/// path after the primary uber program has linked, isolated from Windfoil's `GlLinkState`
+/// fallback and compact-glyph degradation. Once all deferred links finish, populates
+/// `DevicePipelineCache` from `GlContext::program_cache` with zero additional GL compiles.
+#[cfg(feature = "webgl")]
+async fn prewarm_damage_blits_parallel(
+    device: &rune_gpu::Device,
+    renderer: &Renderer,
+    quitting: &std::sync::atomic::AtomicBool,
+) -> Result<(), Option<String>> {
+    use std::sync::atomic::Ordering;
+    use crate::platform::gl_links::{GL_LINK_POLL_INTERVAL, GL_LINK_TIMEOUT};
+    use crate::time::Instant;
+
+    if quitting.load(Ordering::Acquire) {
+        return Err(None);
+    }
+    struct PendingLinkCancelGuard<'a>(Option<&'a rune_gpu::Device>);
+    impl Drop for PendingLinkCancelGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(d) = self.0.take() {
+                cancel_pending_links(d);
+            }
+        }
+    }
+    let mut cancel_guard = PendingLinkCancelGuard(Some(device));
+    {
+        struct DeferGuard<'a>(&'a rune_gpu::Device);
+        impl Drop for DeferGuard<'_> {
+            fn drop(&mut self) {
+                set_defer_links(self.0, false);
+            }
+        }
+        set_defer_links(device, true);
+        let _guard = DeferGuard(device);
+        crate::render::without_pipeline_cache(|| {
+            renderer.core.prewarm_damage_blit_pipelines(device);
+        });
+    }
+    let deadline = Instant::now() + GL_LINK_TIMEOUT;
+    let mut failed = false;
+    while pending_links(device) > 0 {
+        super::sleep_turn(GL_LINK_POLL_INTERVAL).await;
+        if quitting.load(Ordering::Acquire) {
+            cancel_guard.0 = None;
+            cancel_pending_links(device);
+            return Err(None);
+        }
+        let outcome = poll_links(device);
+        if outcome.context_lost {
+            cancel_guard.0 = None;
+            cancel_pending_links(device);
+            return Err(Some("WebGL2 context lost while compiling shaders".into()));
+        }
+        if outcome.error.is_some() {
+            failed = true;
+        }
+        if outcome.pending == 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            failed = true;
+            cancel_pending_links(device);
+            break;
+        }
+    }
+    cancel_guard.0 = None;
+    if failed {
+        cancel_pending_links(device);
+    } else {
+        renderer.core.prewarm_damage_blit_pipelines(device);
+    }
+    Ok(())
 }
 
 /// Pre-warms `glyph_compact` and `glyph_compact_unfaded` on the `KHR_parallel_shader_compile`
@@ -983,14 +1110,23 @@ pub(super) async fn warm_webgl2(
                 }
                 GlLinkEffect::Deliver => {
                     let mut ready = renderer.expect("deferred WebGL2 renderer");
-                    match prewarm_compact_glyphs_parallel(device, &mut ready, quitting).await {
-                        Ok(()) => {
-                            crate::marks::mark("web.gpu.warmed");
-                            return WebGlWarm::Ready(ready);
-                        }
-                        Err(Some(reason)) => return WebGlWarm::Failed(reason),
-                        Err(None) => return WebGlWarm::Aborted,
+                    if let Err(err) = prewarm_compact_glyphs_parallel(device, &mut ready, quitting).await {
+                        return match err {
+                            Some(reason) => WebGlWarm::Failed(reason),
+                            None => WebGlWarm::Aborted,
+                        };
                     }
+                    // `FillPass` (`R8Unorm`) shares Windfoil's already-linked `(vs, fs)` program
+                    // in `GlContext::program_cache` (zero GL compiles).
+                    ready.core.prewarm_fill_pipeline(device);
+                    if let Err(err) = prewarm_damage_blits_parallel(device, &ready, quitting).await {
+                        return match err {
+                            Some(reason) => WebGlWarm::Failed(reason),
+                            None => WebGlWarm::Aborted,
+                        };
+                    }
+                    crate::marks::mark("web.gpu.warmed");
+                    return WebGlWarm::Ready(ready);
                 }
                 GlLinkEffect::Fail(reason) => {
                     drop(renderer);

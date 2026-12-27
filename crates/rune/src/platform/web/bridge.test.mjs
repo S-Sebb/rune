@@ -5945,12 +5945,17 @@ test('syncWebImages renders display-only <img> elements without crossOrigin, reu
         assert.equal(imgA.decoding, 'async');
         assert.equal(imgA.draggable, false);
         assert.equal(imgA.getAttribute('aria-hidden'), 'true');
-        assert.ok(imgA.style.cssText.includes('left:20px;top:30px;width:64px;height:48px'));
-        assert.ok(imgA.style.cssText.includes('object-fit:cover;object-position:0% 100%'));
-        assert.ok(imgA.style.cssText.includes('border-radius:12px 12px 12px 12px'));
-        assert.ok(imgA.style.cssText.includes('image-rendering:pixelated'));
-        assert.ok(imgA.style.cssText.includes('opacity:0.75'));
-        assert.ok(imgB.style.cssText.includes('transform:matrix(0,1,-1,0,140,30)'));
+        assert.ok(imgA.style.cssText.includes('position:absolute;left:0;top:0;'));
+        assert.ok(imgA.style.cssText.includes('will-change:transform;contain:layout style;'));
+        assert.equal(imgA.style.transform, 'translate3d(20px,30px,0)');
+        assert.equal(imgA.style.width, '64px');
+        assert.equal(imgA.style.height, '48px');
+        assert.equal(imgA.style.objectFit, 'cover');
+        assert.equal(imgA.style.objectPosition, '0% 100%');
+        assert.equal(imgA.style.borderRadius, '12px 12px 12px 12px');
+        assert.equal(imgA.style.imageRendering, 'pixelated');
+        assert.equal(imgA.style.opacity, '0.75');
+        assert.equal(imgB.style.transform, 'matrix(0,1,-1,0,140,30)');
 
         // 2. Add hard clip + rounded clip wrapper and reorder B before A: must reuse exact same <img> elements.
         let srcWrites = 0;
@@ -5975,14 +5980,52 @@ test('syncWebImages renders display-only <img> elements without crossOrigin, reu
         assert.equal(h.webImages.children[0], imgB, 'paint order must update in DOM');
         const outerClip = h.webImages.children[1];
         assert.equal(outerClip.tagName, 'DIV');
-        assert.ok(outerClip.style.cssText.includes('left:10px;top:40px;width:80px;height:38px;overflow:hidden'));
+        assert.ok(outerClip.style.cssText.includes('position:absolute;left:0;top:0;overflow:hidden;pointer-events:none;will-change:transform;contain:layout style;'));
+        assert.equal(outerClip.style.transform, 'translate3d(10px,40px,0)');
+        assert.equal(outerClip.style.width, '80px');
+        assert.equal(outerClip.style.height, '38px');
         const roundClip = outerClip.children[0];
         assert.equal(roundClip.tagName, 'DIV');
         // Relative to outerClip origin (10, 40): (15-10, 25-40) = (5, -15).
-        assert.ok(roundClip.style.cssText.includes('left:5px;top:-15px;width:90px;height:80px;overflow:hidden;pointer-events:none;border-radius:16px 16px 16px 16px'));
+        assert.equal(roundClip.style.transform, 'translate3d(5px,-15px,0)');
+        assert.equal(roundClip.style.width, '90px');
+        assert.equal(roundClip.style.height, '80px');
+        assert.equal(roundClip.style.borderRadius, '16px 16px 16px 16px');
         assert.equal(roundClip.children[0], imgA, 'imgA must be moved inside nested clip wrappers without recreation');
         // Relative to roundClip origin (15, 25): (20-15, 30-25) = (5, 5).
-        assert.ok(imgA.style.cssText.includes('left:5px;top:5px;width:64px;height:48px'));
+        assert.equal(imgA.style.transform, 'translate3d(5px,5px,0)');
+        assert.equal(imgA.style.width, '64px');
+        assert.equal(imgA.style.height, '48px');
+
+        // 2b. Scrolling position-only update must be 100% compositor-only: zero cssText/width/height/radius writes.
+        const layoutWrites = { cssText: 0, width: 0, height: 0, borderRadius: 0, opacity: 0, transform: 0 };
+        for (const el of [outerClip, roundClip, imgA]) {
+            for (const prop of Object.keys(layoutWrites)) {
+                let cur = el.style[prop];
+                Object.defineProperty(el.style, prop, {
+                    get() { return cur; },
+                    set(v) { layoutWrites[prop] += 1; cur = v; },
+                    configurable: true,
+                });
+            }
+        }
+        bridge.syncWebImages(h, JSON.stringify([
+            { id: '20', u: 'https://cdn.example.com/b.png', r: [100, 10, 40, 40] },
+            {
+                id: '10',
+                u: 'https://cdn.example.com/a.png',
+                r: [20, 10, 64, 48],
+                c: [10, 20, 80, 38],
+                rc: [[15, 5, 90, 80, 16, 16, 16, 16]],
+            },
+        ]));
+        assert.equal(layoutWrites.cssText, 0, 'scroll must never rewrite style.cssText');
+        assert.equal(layoutWrites.width, 0, 'scroll must never rewrite unchanged width');
+        assert.equal(layoutWrites.height, 0, 'scroll must never rewrite unchanged height');
+        assert.equal(layoutWrites.borderRadius, 0, 'scroll must never rewrite unchanged borderRadius');
+        assert.equal(layoutWrites.opacity, 0, 'scroll must never rewrite unchanged opacity');
+        assert.equal(layoutWrites.transform, 1, 'only outerClip transform changed when children keep same relative offset');
+        assert.equal(outerClip.style.transform, 'translate3d(10px,20px,0)');
 
         // 3. Unwrap back to 0 clips and remove imgB: imgA stays reused directly in layer.
         bridge.syncWebImages(h, JSON.stringify([
@@ -5990,7 +6033,9 @@ test('syncWebImages renders display-only <img> elements without crossOrigin, reu
         ]));
         assert.equal(h.webImages.children.length, 1);
         assert.equal(h.webImages.children[0], imgA);
-        assert.ok(imgA.style.cssText.includes('left:24px;top:34px;width:64px;height:48px'));
+        assert.equal(imgA.style.transform, 'translate3d(24px,34px,0)');
+        assert.equal(imgA.style.width, '64px');
+        assert.equal(imgA.style.height, '48px');
 
         // 4. Keyboard shift moves webImages alongside canvas and a11y.
         bridge.sync(h, 'field', 'abc', 0, 3, 3, false);
@@ -11382,21 +11427,34 @@ test('takeWheelMeta queues DOM_DELTA_PIXEL metadata in FIFO order, delta-matches
             writable: true,
         });
         try {
-            // 6a. Synchronous consume from a11y overlay layer (no double-push).
+            // 6a. Synchronous consume from a11y overlay layer (no double-push) and verify
+            //     forwarded synthetic WheelEvent also pins own wheelDeltaX/wheelDeltaY.
+            const forwardedEvents = [];
+            const captureForwarded = ev => { forwardedEvents.push(ev); };
+            canvas.addEventListener('wheel', captureForwarded, { capture: true });
             canvasWheels.unshift(syncWinitConsumer);
             seen.length = 0;
-            h.a11y.dispatchEvent({
-                type: 'wheel',
-                target: h.a11y,
-                deltaMode: 0,
-                deltaX: 0,
-                deltaY: 80,
-                wheelDeltaX: 0,
-                wheelDeltaY: -120,
-                clientX: 40,
-                clientY: 20,
-                preventDefault() {},
-            });
+            try {
+                h.a11y.dispatchEvent({
+                    type: 'wheel',
+                    target: h.a11y,
+                    deltaMode: 0,
+                    deltaX: 0,
+                    deltaY: 80,
+                    wheelDeltaX: 0,
+                    wheelDeltaY: -120,
+                    clientX: 40,
+                    clientY: 20,
+                    preventDefault() {},
+                });
+            } finally {
+                canvas.removeEventListener('wheel', captureForwarded, { capture: true });
+            }
+            assert.equal(forwardedEvents.length, 1);
+            assert.equal(Object.hasOwn(forwardedEvents[0], 'wheelDeltaX'), true);
+            assert.equal(Object.hasOwn(forwardedEvents[0], 'wheelDeltaY'), true);
+            assert.equal(forwardedEvents[0].wheelDeltaX, 0);
+            assert.equal(forwardedEvents[0].wheelDeltaY, -120);
             assert.equal(seen.length, 1);
             assert.equal(seen[0].ok, true);
             assert.deepEqual(seen[0].vals, [0, 0, 80, 0, -120], 'a11y forwarded wheel must preserve original wheelDeltaY');

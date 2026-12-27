@@ -113,6 +113,13 @@ pub struct GlStateCache {
     pub empty_vao_ebo: Option<u64>,
     pub vao_states: Vec<VaoState>,
     pub vao_use_tick: u64,
+
+    /// Currently bound `GL_READ_FRAMEBUFFER` (`None` = unknown, `Some(0)` = default canvas FBO
+    /// `null`, `Some(id)` = monotonic FBO resource id).
+    pub read_framebuffer: Option<u64>,
+    /// Currently bound `GL_DRAW_FRAMEBUFFER` (`None` = unknown, `Some(0)` = default canvas FBO
+    /// `null`, `Some(id)` = monotonic FBO resource id).
+    pub draw_framebuffer: Option<u64>,
 }
 
 impl Default for GlStateCache {
@@ -162,6 +169,8 @@ impl GlStateCache {
             empty_vao_ebo: None,
             vao_states: Vec::new(),
             vao_use_tick: 0,
+            read_framebuffer: None,
+            draw_framebuffer: None,
         }
     }
 
@@ -178,6 +187,7 @@ impl GlStateCache {
         self.scissor_enabled = Some(false);
         self.color_mask = Some(0xF);
         if used_srgb_shader {
+            self.draw_framebuffer = Some(0);
             self.viewport = None;
             self.depth_test = Some(false);
             self.stencil_test = Some(false);
@@ -192,10 +202,13 @@ impl GlStateCache {
         }
     }
 
-    /// Updates cached scissor and color mask after `execute_copy_texture_to_texture`.
+    /// Updates cached scissor, color mask, and framebuffer bindings after
+    /// `execute_copy_texture_to_texture`.
     pub fn note_after_copy_tex_to_tex(&mut self) {
         self.scissor_enabled = Some(false);
         self.color_mask = Some(0xF);
+        self.read_framebuffer = Some(0);
+        self.draw_framebuffer = Some(0);
     }
 
     /// Updates cached state when external buffer upload/creation binds and unbinds `target`.
@@ -302,7 +315,61 @@ impl GlStateCache {
         }
     }
 
+    /// Evicts any cached `READ_FRAMEBUFFER` / `DRAW_FRAMEBUFFER` reference to a deleted FBO `id`.
+    pub fn invalidate_framebuffer(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        if self.read_framebuffer == Some(id) {
+            self.read_framebuffer = None;
+        }
+        if self.draw_framebuffer == Some(id) {
+            self.draw_framebuffer = None;
+        }
+    }
+
+    /// Invalidates both cached framebuffer bindings (e.g. after canvas resize / surface reconfigure).
+    pub fn invalidate_framebuffers(&mut self) {
+        self.read_framebuffer = None;
+        self.draw_framebuffer = None;
+    }
+
     // --- Transition helpers (return `true` when GL call must be emitted) ---
+
+    /// Returns `true` when `gl.bind_framebuffer(GL_FRAMEBUFFER, ...)` must be emitted so both
+    /// `READ_FRAMEBUFFER` and `DRAW_FRAMEBUFFER` are bound to `id` (`0` = default canvas FBO).
+    #[inline]
+    pub fn need_framebuffer(&mut self, id: u64) -> bool {
+        if self.read_framebuffer == Some(id) && self.draw_framebuffer == Some(id) {
+            false
+        } else {
+            self.read_framebuffer = Some(id);
+            self.draw_framebuffer = Some(id);
+            true
+        }
+    }
+
+    /// Returns `true` when `gl.bind_framebuffer(GL_READ_FRAMEBUFFER, ...)` must be emitted.
+    #[inline]
+    pub fn need_read_framebuffer(&mut self, id: u64) -> bool {
+        if self.read_framebuffer == Some(id) {
+            false
+        } else {
+            self.read_framebuffer = Some(id);
+            true
+        }
+    }
+
+    /// Returns `true` when `gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, ...)` must be emitted.
+    #[inline]
+    pub fn need_draw_framebuffer(&mut self, id: u64) -> bool {
+        if self.draw_framebuffer == Some(id) {
+            false
+        } else {
+            self.draw_framebuffer = Some(id);
+            true
+        }
+    }
 
     #[inline]
     pub fn need_program(&mut self, id: u64) -> bool {
@@ -931,5 +998,51 @@ mod tests {
         assert!(evicted2);
         assert_eq!(reused2, 2);
         assert_eq!(c.vao_states[2].mask, 0xBEEF);
+    }
+
+    #[test]
+    fn framebuffer_cache_tracks_read_draw_and_combined_targets_and_invalidates_cleanly() {
+        let mut c = GlStateCache::new();
+        assert_eq!(c.read_framebuffer, None);
+        assert_eq!(c.draw_framebuffer, None);
+
+        // Combined GL_FRAMEBUFFER bind sets both READ and DRAW targets.
+        assert!(c.need_framebuffer(42));
+        assert!(!c.need_framebuffer(42));
+        assert!(!c.need_read_framebuffer(42));
+        assert!(!c.need_draw_framebuffer(42));
+
+        // Linear present path: READ stays on swapchain FBO 42 (skip!), DRAW switches to 0.
+        assert!(c.need_draw_framebuffer(0));
+        assert!(!c.need_draw_framebuffer(0));
+        assert!(!c.need_read_framebuffer(42));
+        // Combined bind to 42 must re-emit because DRAW is 0 (mismatch).
+        assert!(c.need_framebuffer(42));
+        assert!(!c.need_framebuffer(42));
+
+        // Deleting FBO 42 invalidates both READ and DRAW if bound to 42, leaving other IDs intact.
+        assert!(c.need_read_framebuffer(99));
+        c.invalidate_framebuffer(42);
+        assert_eq!(c.read_framebuffer, Some(99));
+        assert_eq!(c.draw_framebuffer, None);
+        assert!(!c.need_read_framebuffer(99));
+        assert!(c.need_draw_framebuffer(42));
+
+        // Copy tex-to-tex records unbound 0/0; sRGB present records DRAW=0 without clobbering READ.
+        c.note_after_copy_tex_to_tex();
+        assert!(!c.need_framebuffer(0));
+        assert!(c.need_read_framebuffer(7));
+        assert!(c.need_draw_framebuffer(7));
+        c.note_after_present(true);
+        assert_eq!(c.read_framebuffer, Some(7));
+        assert_eq!(c.draw_framebuffer, Some(0));
+
+        // Resize / reconfigure invalidates both targets; context loss reset_all clears both.
+        c.invalidate_framebuffers();
+        assert_eq!(c.read_framebuffer, None);
+        assert_eq!(c.draw_framebuffer, None);
+        assert!(c.need_framebuffer(12));
+        c.reset_all();
+        assert!(c.need_framebuffer(12));
     }
 }

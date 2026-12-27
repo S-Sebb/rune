@@ -608,6 +608,41 @@ impl Renderer {
         }
     }
 
+    /// Pre-compiles and caches the Windfoil `R8Unorm` `"atlas fill"` render pipeline in
+    /// `DevicePipelineCache` without allocating `FillPass` uniform/vertex buffers, so the first
+    /// scroll that queues outline masks hits the cached pipeline instead of compiling shaders
+    /// mid-scroll. No-op when this renderer is not Windfoil, uses CPU fills, or is already cached.
+    #[doc(hidden)]
+    pub fn prewarm_fill_pipeline(&self, device: &rune_gpu::Device) {
+        if self.cpu_atlas_fills || !matches!(self.uber, variant::Uber::Windfoil { .. }) {
+            return;
+        }
+        use super::pipelines::cache;
+        let device_cache = cache::for_device(device);
+        if device_cache.as_ref().is_some_and(|c| {
+            c.is_evicted()
+                || c.is_fill_coordinator_shutdown()
+                || c.get_fill_pipeline(self.uber_key).is_some()
+        }) {
+            return;
+        }
+        let p = match &self.shader {
+            Some(s) => FillPass::build_pipeline(device, &self.layout, s),
+            None => {
+                let (s, p) = Self::compile_uber_for_key(device, self.uber_key, |s| {
+                    FillPass::build_pipeline(device, &self.layout, s)
+                });
+                if let Some(c) = &device_cache {
+                    c.set_uber_shader(self.uber_key, s);
+                }
+                p
+            }
+        };
+        if let Some(c) = &device_cache {
+            c.put_fill_pipeline(self.uber_key, p);
+        }
+    }
+
     /// Materializes the lazy [`FillPass`] PSO and GPU buffers on the first pending outline fill.
     pub(crate) fn ensure_fill_pass(&mut self, device: &rune_gpu::Device) {
         if matches!(&self.uber, variant::Uber::Windfoil { fill, .. } if fill.is_ready()) {

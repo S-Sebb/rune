@@ -223,15 +223,18 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
 fn web_trackpad_pixel_deltas_stay_precise_and_land_immediately_without_ease() {
     let plain = Mods::default();
 
-    // Fast swipe hitting 40 px / 80 px matches Blink/WebKit's continuous formula `wheelDelta == -3 * delta`,
-    // small deltas, diagonal swipes, and sub-pixel diagonal deltas all stay precise.
+    // Continuous trackpad swipes (macOS `-3 * delta` including exact 15-multiples, non-15
+    // `wheelDelta`, fractional CSS pixel deltas, small `< 4` px deltas, diagonal swipes, and
+    // sub-pixel diagonals) all stay precise.
     let trackpad_cases = [
-        (0.0_f32, 40.0_f32, Some(0.0_f32), Some(-120.0_f32), false),
+        (0.0_f32, 40.0_f32, Some(0.0_f32), Some(-120.0_f32), true),
         (0.0, 80.0, Some(0.0), Some(-240.0), true),
+        (0.0, 40.3, Some(0.0), Some(-120.0), false),
+        (0.0, 38.0, Some(0.0), Some(-114.0), false),
         (0.0, 3.0, Some(0.0), Some(-9.0), false),
         (4.0, 12.0, Some(-12.0), Some(-36.0), true),
         (0.2, 40.0, Some(0.0), Some(-120.0), true),
-        (0.0, 15.0, Some(0.0), Some(-45.0), false), // high-res free-spinning wheel fraction
+        (0.0, 14.0, Some(0.0), Some(-42.0), false),
     ];
     for (dx, dy, wdx, wdy, is_mac) in trackpad_cases {
         let input = web_px_input(dx, dy, wdx, wdy, 2.0, plain, is_mac);
@@ -242,24 +245,25 @@ fn web_trackpad_pixel_deltas_stay_precise_and_land_immediately_without_ease() {
     rt.frame(0.0);
     rt.pointer_move(100.0, 100.0);
 
-    // 40 px fast trackpad swipe lands 1:1 immediately with ZERO ease frames.
-    let fast = web_px_input(0.0, 40.0, Some(0.0), Some(-120.0), 2.0, plain, false);
+    // 38 px fast trackpad swipe (non-15 `wheelDeltaY = -114`) lands 1:1 immediately with ZERO ease frames.
+    let fast = web_px_input(0.0, 38.0, Some(0.0), Some(-114.0), 2.0, plain, false);
     assert_eq!(web_wheel(rt.core_mut(), fast, false, false), (true, Some(true)));
-    assert_eq!(scroll_offset(&rt, "board").0, 40.0, "trackpad must move 1:1 immediately");
+    assert_eq!(scroll_offset(&rt, "board").0, 38.0, "trackpad must move 1:1 immediately");
     assert!(!rt.frame(DT), "trackpad swipe must not schedule WheelEase frames");
 
     // Small delta lands 1:1 immediately.
     let small = web_px_input(0.0, 3.0, Some(0.0), Some(-9.0), 2.0, plain, false);
     assert_eq!(web_wheel(rt.core_mut(), small, false, false), (true, Some(true)));
-    assert_eq!(scroll_offset(&rt, "board").0, 43.0);
+    assert_eq!(scroll_offset(&rt, "board").0, 41.0);
     assert!(!rt.frame(DT));
 
     // WheelLock::DeltaKind mixed run: once a run is Precise, a subsequent mid-swipe notched
-    // frame within RUN_IDLE stays precise (1:1, no ease) rather than oscillating into glide.
+    // frame within RUN_IDLE (including a coincidental 40/-120 or 100/-120) stays precise (1:1,
+    // no ease) rather than oscillating into glide.
     let stray = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, plain, false);
     assert!(stray.notch && !stray.precise && stray.ticks == Some(-1.0));
     assert_eq!(web_wheel(rt.core_mut(), stray, false, false), (true, Some(true)));
-    assert_eq!(scroll_offset(&rt, "board").0, 143.0, "active precise run must stay 1:1");
+    assert_eq!(scroll_offset(&rt, "board").0, 141.0, "active precise run must stay 1:1");
     assert!(!rt.frame(DT), "active precise run must not start WheelEase");
 }
 
@@ -333,9 +337,9 @@ fn web_discrete_mouse_wheel_routes_scroll_x_wheel_and_shift_wheel_horizontally()
 
     // Trackpad vertical swipe over the same scroll_x_wheel strip stays precise and scrolls `page`.
     rt.frame(1.0);
-    let trackpad = web_px_input(0.0, 40.0, Some(0.0), Some(-120.0), 1.0, Mods::default(), false);
+    let trackpad = web_px_input(0.0, 38.0, Some(0.0), Some(-114.0), 1.0, Mods::default(), false);
     assert_eq!(web_wheel(rt.core_mut(), trackpad, false, false), (true, Some(true)));
-    assert_eq!(scroll_offset(&rt, "page").0, 40.0);
+    assert_eq!(scroll_offset(&rt, "page").0, 38.0);
     assert!((scroll_offset(&rt, "strip").1 - 100.0).abs() < 1e-2);
     assert!(!rt.frame(DT));
 
@@ -751,7 +755,8 @@ fn web_truncation_boundary_and_adversarial_continuous_deltas_never_ease() {
         (20.0, -120.0, 1.25, false),
         (31.0, -120.0, 1.25, false),
         (12.0, -36.0, 1.25, false),
-        (40.0, -120.0, 1.25, false),
+        (40.0, -120.0, 1.25, true),      // macOS -3*delta trackpad always stays precise
+        (5.2, -15.0, 1.25, false),       // fractional delta near 15-multiple stays precise
         (32.0, -96.0, 1.25, false),
         // Trackpad truncation boundaries and malformed wheelDelta values
         (40.0 / 1.4, -85.0, 1.4, false), // 140% zoom fast 40 px trackpad swipe (`-3 * 28.57 = -85.71`)
@@ -1002,15 +1007,17 @@ fn web_linux_wayland_fractional_125_notched_wheel_eases_for_chrome_and_firefox()
         );
     }
     let rejected_continuous = [
-        (40.0_f32, Some(-120.0_f32), 1.25_f32, false), // Blink continuous trackpad (-3 * delta)
-        (32.0, Some(-96.0), 1.25, false),             // Blink continuous trackpad at 125% zoom
-        (16.0, Some(-48.0), 1.25, false),             // trackpad gesture
-        (31.0, Some(-120.0), 1.25, false),            // tiny < 32 DIP delta
-        (20.0, Some(-120.0), 1.25, false),            // tiny < 32 DIP delta
-        (50.0, None, 1.25, false),                    // missing wheelDelta
-        (50.0, Some(0.0), 1.25, false),               // zero wheelDelta
-        (12.0, Some(-36.0), 2.0, true),               // macOS trackpad/momentum stream
-        (3.0, Some(-120.0), 2.0, true),               // macOS tiny < 4 DIP delta
+        (40.0_f32, Some(-120.0_f32), 1.25_f32, true),  // macOS Blink/WebKit trackpad (-3 * delta)
+        (40.3, Some(-120.0), 1.25, false),             // fractional trackpad delta near -120
+        (5.2, Some(-15.0), 1.25, false),               // fractional trackpad delta near -15
+        (32.0, Some(-96.0), 1.25, false),              // non-15 continuous trackpad at 125% zoom
+        (16.0, Some(-48.0), 1.25, false),              // non-15 trackpad gesture
+        (31.0, Some(-120.0), 1.25, false),             // tiny < 32 DIP delta
+        (20.0, Some(-120.0), 1.25, false),             // tiny < 32 DIP delta
+        (50.0, None, 1.25, false),                     // missing wheelDelta
+        (50.0, Some(0.0), 1.25, false),                // zero wheelDelta
+        (12.0, Some(-36.0), 2.0, true),                // macOS trackpad/momentum stream
+        (3.0, Some(-120.0), 2.0, true),                // macOS tiny < 4 DIP delta
     ];
     for (dy, wdy, scale, is_mac) in rejected_continuous {
         let input = web_px_input(0.0, dy, Some(0.0), wdy, scale, plain, is_mac);
@@ -1144,4 +1151,83 @@ fn web_fractional_dom_delta_line_eases_and_preserves_exact_deltas_and_ticks() {
         "expected landed ~{expected_snapped}, got {}",
         scroll_offset(&rt, "board").0,
     );
+}
+
+#[test]
+fn web_linux_ozone_wayland_neg3_lattice_and_hires_steps_ease_without_poisoning_run() {
+    let plain = Mods::default();
+
+    // Linux Ozone/Wayland Chromium emits `wheelDelta = -3 * delta` for mouse wheels too:
+    // full detents (`40/-120`, `120/-360`) and `REL_WHEEL_HI_RES` `1/8`-detent steps
+    // (`5/-15`, `10/-30`, `15/-45`, `20/-60`). All must classify as discrete notches and ease.
+    let lattice_cases = [
+        // (delta_y, wheel_delta_y, scale, expected_ticks)
+        (40.0_f32, -120.0_f32, 1.0_f32, Some(-1.0_f32)),
+        (40.0, -120.0, 1.25, Some(-1.0)),
+        (120.0, -360.0, 1.0, None), // 1x*100% k=3 vs 3x*33.3% k=1 (ambiguous k, still discrete)
+        (120.0, -360.0, 1.25, None),
+        (5.0, -15.0, 1.0, None),
+        (5.0, -15.0, 1.25, None),
+        (10.0, -30.0, 1.25, None),
+        (15.0, -45.0, 1.25, None),
+        (20.0, -60.0, 1.25, None),
+        (20.0, -60.0, 2.0, None),
+    ];
+    for (dy, wdy, scale, expected_ticks) in lattice_cases {
+        let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), scale, plain, false);
+        assert!(
+            input.notch && !input.precise && input.ticks == expected_ticks,
+            "Linux Wayland lattice step must classify as discrete notch: dy={dy}, wdy={wdy}, scale={scale}: {input:?}",
+        );
+        // Same `(dy, wdy)` on macOS MUST stay precise (`!notch && precise`).
+        let mac_input = web_px_input(0.0, dy, Some(0.0), Some(wdy), scale, plain, true);
+        assert!(
+            mac_input.precise && !mac_input.notch && mac_input.ticks.is_none(),
+            "macOS -3*delta must stay precise: dy={dy}, wdy={wdy}, scale={scale}: {mac_input:?}",
+        );
+    }
+
+    // Multi-step hi-res run (`5/-15` -> `10/-30` -> `20/-60` -> `40/-120`) at 1.25x Wayland
+    // stays `Notched` across the entire run (zero mid-run `WheelLock` poisoning) and glides
+    // smoothly to the cumulative target (75.0 CSS px).
+    let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.25));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+    for (dy, wdy) in [(5.0_f32, -15.0_f32), (10.0, -30.0), (20.0, -60.0), (40.0, -120.0)] {
+        let step = web_px_input(0.0, dy, Some(0.0), Some(wdy), 1.25, plain, false);
+        assert!(step.notch && !step.precise);
+        assert_eq!(web_wheel(rt.core_mut(), step, false, false), (true, Some(true)));
+        assert!(rt.frame(DT), "hi-res lattice step dy={dy} must keep WheelEase active");
+        assert!(rt.core().scroll.has_active_wheel_ease());
+    }
+    let mid = scroll_offset(&rt, "board").0;
+    assert!(mid > 0.0 && mid < 75.0, "expected mid-glide in (0, 75), got {mid}");
+    assert!(settle_frames(&mut rt, 60), "stacked Wayland hi-res ease must settle");
+    let snapped = (75.0_f64 * 1.25).round() / 1.25;
+    assert!(
+        (scroll_offset(&rt, "board").0 - snapped).abs() < 1e-2,
+        "expected cumulative target ~{snapped}, got {}",
+        scroll_offset(&rt, "board").0,
+    );
+
+    // Continuous fractional trackpad deltas, non-15 `wheelDelta`, small `< 4` deltas, and
+    // dual-axis diagonals STILL stay `precise = true, notch = false`.
+    let continuous_rejects = [
+        (0.0_f32, 5.2_f32, Some(0.0_f32), Some(-15.0_f32)),
+        (0.0, 10.4, Some(0.0), Some(-31.0)),
+        (0.0, 40.3, Some(0.0), Some(-120.0)),
+        (0.0, 3.0, Some(0.0), Some(-9.0)),
+        (0.0, 12.0, Some(0.0), Some(-36.0)),
+        (0.0, 18.0, Some(0.0), Some(-54.0)),
+        (0.0, 32.0, Some(0.0), Some(-96.0)),
+        (40.0, 40.0, Some(-120.0), Some(-120.0)),
+        (0.2, 40.0, Some(0.0), Some(-120.0)),
+    ];
+    for (dx, dy, wdx, wdy) in continuous_rejects {
+        let input = web_px_input(dx, dy, wdx, wdy, 1.25, plain, false);
+        assert!(
+            input.precise && !input.notch && input.ticks.is_none(),
+            "continuous/diagonal trackpad delta must stay precise: dx={dx}, dy={dy}, wdx={wdx:?}, wdy={wdy:?}: {input:?}",
+        );
+    }
 }

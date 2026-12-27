@@ -467,7 +467,7 @@ pub(crate) enum GlTextureBacking {
     Texture2D {
         raw: WebGlTexture,
         owned: bool,
-        swapchain_fbo: Option<WebGlFramebuffer>,
+        swapchain_fbo: Option<(u64, WebGlFramebuffer)>,
     },
     Texture2DArray {
         raw: WebGlTexture,
@@ -519,16 +519,25 @@ impl GlTextureInner {
     fn evict_fbo_cache(&self) {
         let id = self.id;
         let mut cache = self.ctx.fbo_cache.borrow_mut();
-        cache.retain(|k, fbo| {
+        let mut evicted_fbo_ids = Vec::new();
+        cache.retain(|k, (fbo_id, fbo)| {
             let uses = k.colors.iter().any(|&(tid, _, _)| tid == id)
                 || k.depth_stencil.is_some_and(|(tid, _, _)| tid == id);
             if uses {
+                evicted_fbo_ids.push(*fbo_id);
                 self.ctx.gl.delete_framebuffer(Some(fbo));
                 false
             } else {
                 true
             }
         });
+        drop(cache);
+        if !evicted_fbo_ids.is_empty() {
+            let mut state = self.ctx.state_cache.borrow_mut();
+            for fbo_id in evicted_fbo_ids {
+                state.invalidate_framebuffer(fbo_id);
+            }
+        }
     }
 
     fn destroy_inner(&self) {
@@ -589,6 +598,7 @@ impl GlTexture {
     pub(crate) fn from_swapchain(
         ctx: Rc<GlContext>,
         raw: WebGlTexture,
+        fbo_id: u64,
         fbo: WebGlFramebuffer,
         size: Extent3d,
         dimension: TextureDimension,
@@ -603,7 +613,7 @@ impl GlTexture {
                 backing: GlTextureBacking::Texture2D {
                     raw,
                     owned: false,
-                    swapchain_fbo: Some(fbo),
+                    swapchain_fbo: Some((fbo_id, fbo)),
                 },
                 size,
                 mip_level_count: 1,

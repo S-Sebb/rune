@@ -227,11 +227,27 @@ fn is_plausible_discrete_step_dips(ad: f64, ai: f64, is_mac: bool) -> bool {
         return None;
     }
     // Reject Blink/WebKit's continuous trackpad formula (`static_cast<int>(-3.0 * delta)`,
-    // whose truncation error is in `[0.0, 1.0)` — e.g. a fast 40 px swipe producing
-    // `wheelDeltaY = -120`, or `-85` at 140% zoom).
-    if (f64::from(wd) + 3.0 * f64::from(d)).abs() <= 1.25 {
-        return None;
-    }
+    // whose truncation error is in `[0.0, 1.0)`), except on non-macOS when the event lands on
+    // Linux Ozone/Wayland's discrete mouse-wheel lattice: integer CSS pixel delta `|d| >= 4.0`
+    // (`|d - round(d)| <= 0.05`) and `|wd|` an exact multiple of `15` within `0.01` (`1/8` of a
+    // 120-unit detent, covering `40/-120`, `120/-360`, and `REL_WHEEL_HI_RES` `5/-15`, `10/-30`,
+    // `20/-60`), while still rejecting fractional trackpad deltas, non-15 `wd`, dual-axis
+    // diagonals, and all macOS trackpads.
+    let near_neg3 = (f64::from(wd) + 3.0 * f64::from(d)).abs() <= 1.25;
+    let lattice_wheel = if near_neg3 {
+        if is_mac {
+            return None;
+        }
+        let ad = f64::from(d.abs());
+        let is_int_delta = ad >= 4.0 && (ad - ad.round()).abs() <= 0.05;
+        let is_mul_15 = (a - (a / 15.0).round() * 15.0).abs() <= 0.01;
+        if !(is_int_delta && is_mul_15) {
+            return None;
+        }
+        true
+    } else {
+        false
+    };
     // Reject implausible zoom-invariant scroll distances per 120-unit tick (`120 * |d| / |wd|`),
     // filtering tiny `< 32` DIP deltas (or `< 4` on macOS) and extreme outliers (`> 4000` DIPs).
     if !is_plausible_discrete_step_dips(f64::from(d.abs()), ai, is_mac) {
@@ -266,6 +282,15 @@ fn is_plausible_discrete_step_dips(ad: f64, ai: f64, is_mac: bool) -> bool {
             let os = f64::from(n) * 0.125;
             if let Some(z) = snap_browser_zoom(s / os) {
                 matched |= record_zoom_notch_counts(ai, z, &mut unique);
+            }
+        }
+        // Allow non-macOS `1/8`-notch multiples of `15` on the Linux Ozone/Wayland mouse-wheel
+        // lattice (`5/-15`, `10/-30`, `20/-60`, etc.). Sub-detent steps (`ai % 120 != 0`) leave
+        // `ticks = None` so they ease smoothly without fabricating an integer full-notch count.
+        if lattice_wheel {
+            matched = true;
+            if (ai as i64) % 120 != 0 {
+                unique = UniqueK::Ambiguous;
             }
         }
     }

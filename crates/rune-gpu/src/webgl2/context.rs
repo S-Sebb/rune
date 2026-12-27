@@ -218,11 +218,13 @@ pub(crate) struct GlContext {
     pub(crate) masked_vaos: RefCell<Vec<(u32, WebGlVertexArrayObject)>>,
     pub(crate) empty_vao: Option<WebGlVertexArrayObject>,
     pub(crate) temp_read_fbo: Option<WebGlFramebuffer>,
+    pub(crate) temp_read_fbo_id: u64,
     pub(crate) temp_draw_fbo: Option<WebGlFramebuffer>,
+    pub(crate) temp_draw_fbo_id: u64,
     pub(crate) srgb_present_program: RefCell<Option<WebGlProgram>>,
     pub(crate) srgb_present_opaque_loc: RefCell<Option<WebGlUniformLocation>>,
     pub(crate) program_cache: RefCell<GlProgramCache<Rc<GlCachedProgram>>>,
-    pub(crate) fbo_cache: RefCell<HashMap<FboKey, WebGlFramebuffer>>,
+    pub(crate) fbo_cache: RefCell<HashMap<FboKey, (u64, WebGlFramebuffer)>>,
     pub(crate) state_cache: RefCell<GlStateCache>,
     pub(crate) draw_bufs_single: js_sys::Array,
 }
@@ -260,7 +262,7 @@ impl GlContext {
             error_hub: ErrorHub::new(),
             lost: Cell::new(false),
             resources_destroyed: Cell::new(false),
-            next_texture_id: Cell::new(1),
+            next_texture_id: Cell::new(3),
             present_checks_remaining: Cell::new(2),
             has_parallel_compile,
             has_color_buffer_float,
@@ -271,7 +273,9 @@ impl GlContext {
             masked_vaos: RefCell::new(Vec::new()),
             empty_vao,
             temp_read_fbo,
+            temp_read_fbo_id: 1,
             temp_draw_fbo,
+            temp_draw_fbo_id: 2,
             srgb_present_program: RefCell::new(None),
             srgb_present_opaque_loc: RefCell::new(None),
             program_cache: RefCell::new(GlProgramCache::new()),
@@ -504,7 +508,7 @@ impl GlContext {
             cached.delete_once();
         }
         self.state_cache.borrow_mut().reset_all();
-        for (_, fbo) in self.fbo_cache.borrow_mut().drain() {
+        for (_, (_, fbo)) in self.fbo_cache.borrow_mut().drain() {
             self.gl.delete_framebuffer(Some(&fbo));
         }
         *self.srgb_present_opaque_loc.borrow_mut() = None;

@@ -606,7 +606,7 @@ fn acquire_render_fbo(
     ctx: &GlContext,
     colors: &[Option<GlColorAttachment>],
     depth_stencil: Option<&GlDepthStencilAttachment>,
-) -> Option<WebGlFramebuffer> {
+) -> Option<(u64, WebGlFramebuffer)> {
     // Reject invalid attachment handles before creating or binding an FBO.
     for att in colors.iter().flatten() {
         if matches!(att.view.texture.inner.backing, GlTextureBacking::Invalid) {
@@ -632,10 +632,10 @@ fn acquire_render_fbo(
         && depth_stencil.is_none()
         && let Some(c0) = &colors[0]
         && c0.view.base_mip_level == 0
-        && let GlTextureBacking::Texture2D { swapchain_fbo: Some(fbo), .. } =
+        && let GlTextureBacking::Texture2D { swapchain_fbo: Some((fbo_id, fbo)), .. } =
             &c0.view.texture.inner.backing
     {
-        return Some(fbo.clone());
+        return Some((*fbo_id, fbo.clone()));
     }
 
     let key = FboKey {
@@ -659,8 +659,8 @@ fn acquire_render_fbo(
             )
         }),
     };
-    if let Some(cached) = ctx.fbo_cache.borrow().get(&key) {
-        return Some(cached.clone());
+    if let Some((fbo_id, cached)) = ctx.fbo_cache.borrow().get(&key) {
+        return Some((*fbo_id, cached.clone()));
     }
     let gl = &ctx.gl;
     let Some(fbo) = gl.create_framebuffer() else {
@@ -668,7 +668,10 @@ fn acquire_render_fbo(
             .report_internal("WebGL2 createFramebuffer returned null for offscreen render pass");
         return None;
     };
-    gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fbo));
+    let fbo_id = ctx.alloc_resource_id();
+    if ctx.state_cache.borrow_mut().need_framebuffer(fbo_id) {
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fbo));
+    }
     for (i, att) in colors.iter().enumerate() {
         if let Some(a) = att {
             attach_view_to_fbo(gl, Gl::COLOR_ATTACHMENT0 + i as u32, &a.view);
@@ -684,16 +687,19 @@ fn acquire_render_fbo(
         attach_view_to_fbo(gl, att_point, &ds.view);
     }
     let status = gl.check_framebuffer_status(Gl::FRAMEBUFFER);
-    gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
     if status != Gl::FRAMEBUFFER_COMPLETE {
+        if ctx.state_cache.borrow_mut().need_framebuffer(0) {
+            gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+        }
+        ctx.state_cache.borrow_mut().invalidate_framebuffer(fbo_id);
         gl.delete_framebuffer(Some(&fbo));
         ctx.error_hub.report_internal(format!(
             "WebGL2 offscreen framebuffer incomplete (status=0x{status:x})"
         ));
         return None;
     }
-    ctx.fbo_cache.borrow_mut().insert(key, fbo.clone());
-    Some(fbo)
+    ctx.fbo_cache.borrow_mut().insert(key, (fbo_id, fbo.clone()));
+    Some((fbo_id, fbo))
 }
 
 fn mip_dim(base: u32, mip: u32) -> u32 {
@@ -810,7 +816,9 @@ fn execute_copy_texture_to_buffer(
         return;
     };
     let gl = &ctx.gl;
-    gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(read_fbo));
+    if ctx.state_cache.borrow_mut().need_read_framebuffer(ctx.temp_read_fbo_id) {
+        gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(read_fbo));
+    }
     attach_tex_level(gl, Gl::READ_FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, src, src_mip, src_origin.z);
     gl.read_buffer(Gl::COLOR_ATTACHMENT0);
     gl.pixel_storei(Gl::PACK_ALIGNMENT, 1);
@@ -829,7 +837,9 @@ fn execute_copy_texture_to_buffer(
         Some(&mut tmp),
     );
     gl.framebuffer_texture_2d(Gl::READ_FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Gl::TEXTURE_2D, None, 0);
-    gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
+    if ctx.state_cache.borrow_mut().need_read_framebuffer(0) {
+        gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
+    }
     gl.pixel_storei(Gl::PACK_ALIGNMENT, 4);
 
     let bpr = dst_layout.bytes_per_row.map_or(tight_row, |v| v as usize);
@@ -878,10 +888,17 @@ fn execute_copy_texture_to_texture(
         return;
     };
     let gl = &ctx.gl;
-    gl.disable(Gl::SCISSOR_TEST);
-    gl.color_mask(true, true, true, true);
-    gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(read_fbo));
-    gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, Some(draw_fbo));
+    {
+        let mut cache = ctx.state_cache.borrow_mut();
+        apply_scissor_enabled(gl, &mut cache, false);
+        apply_color_mask(gl, &mut cache, ColorWrites::ALL);
+        if cache.need_read_framebuffer(ctx.temp_read_fbo_id) {
+            gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(read_fbo));
+        }
+        if cache.need_draw_framebuffer(ctx.temp_draw_fbo_id) {
+            gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, Some(draw_fbo));
+        }
+    }
     attach_tex_level(gl, Gl::READ_FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, src, src_mip, src_origin.z);
     attach_tex_level(gl, Gl::DRAW_FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, dst, dst_mip, dst_origin.z);
     gl.read_buffer(Gl::COLOR_ATTACHMENT0);
@@ -899,9 +916,16 @@ fn execute_copy_texture_to_texture(
     );
     gl.framebuffer_texture_2d(Gl::READ_FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Gl::TEXTURE_2D, None, 0);
     gl.framebuffer_texture_2d(Gl::DRAW_FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Gl::TEXTURE_2D, None, 0);
-    gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
-    gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
-    ctx.state_cache.borrow_mut().note_after_copy_tex_to_tex();
+    {
+        let mut cache = ctx.state_cache.borrow_mut();
+        if cache.need_read_framebuffer(0) {
+            gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
+        }
+        if cache.need_draw_framebuffer(0) {
+            gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
+        }
+        cache.note_after_copy_tex_to_tex();
+    }
 }
 
 #[inline]
@@ -954,7 +978,7 @@ fn execute_render_pass(
     ops: &[GlPassOp],
 ) {
     let gl = &ctx.gl;
-    let Some(fbo) = acquire_render_fbo(ctx, colors, depth_stencil) else {
+    let Some((fbo_id, fbo)) = acquire_render_fbo(ctx, colors, depth_stencil) else {
         return;
     };
 
@@ -978,9 +1002,14 @@ fn execute_render_pass(
     // Unbind any lingering sampled textures before binding FBO to avoid feedback loop warnings.
     unbind_active_textures(ctx);
 
-    gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fbo));
+    let fbo_changed = ctx.state_cache.borrow_mut().need_framebuffer(fbo_id);
+    if fbo_changed {
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fbo));
+    }
     if colors.len() == 1 && colors[0].is_some() {
-        gl.draw_buffers(&ctx.draw_bufs_single);
+        if fbo_changed {
+            gl.draw_buffers(&ctx.draw_bufs_single);
+        }
     } else {
         let draw_bufs = js_sys::Array::new();
         for (i, att) in colors.iter().enumerate() {
@@ -1195,7 +1224,9 @@ fn execute_render_pass(
         }
         apply_scissor_enabled(gl, &mut cache, false);
     }
-    gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+    // Leave `fbo` bound in `GlStateCache` so consecutive render passes targeting the same FBO
+    // (or `GlSurfaceTexture::present()` reading from `swapchain_fbo`) skip redundant bind/unbind
+    // FFI calls.
 }
 
 fn unbind_active_textures(ctx: &GlContext) {
