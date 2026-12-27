@@ -39,6 +39,7 @@ struct GlMapState {
 }
 
 pub(crate) struct GlBufferInner {
+    pub(crate) id: u64,
     pub(crate) ctx: Rc<GlContext>,
     pub(crate) raw: Option<WebGlBuffer>,
     pub(crate) target: u32,
@@ -53,6 +54,7 @@ pub(crate) struct GlBufferInner {
 impl Drop for GlBufferInner {
     fn drop(&mut self) {
         if !self.destroyed.replace(true) {
+            self.ctx.state_cache.borrow_mut().invalidate_buffer(self.id);
             if let Some(raw) = &self.raw {
                 self.ctx.gl.delete_buffer(Some(raw));
             }
@@ -80,6 +82,7 @@ impl GlBufferInner {
             gl.bind_buffer(self.target, Some(raw));
             gl.buffer_sub_data_with_i32_and_u8_array(self.target, offset as i32, data);
             gl.bind_buffer(self.target, None);
+            self.ctx.state_cache.borrow_mut().note_external_buffer_unbound(self.target);
         }
     }
 
@@ -99,6 +102,7 @@ impl GlBufferInner {
             gl.bind_buffer(self.target, Some(raw));
             gl.get_buffer_sub_data_with_i32_and_u8_array(self.target, 0, &mut out);
             gl.bind_buffer(self.target, None);
+            self.ctx.state_cache.borrow_mut().note_external_buffer_unbound(self.target);
         }
         out
     }
@@ -222,6 +226,7 @@ impl GlBuffer {
                             &cpu[s..e],
                         );
                         gl.bind_buffer(self.inner.target, None);
+                        self.inner.ctx.state_cache.borrow_mut().note_external_buffer_unbound(self.inner.target);
                     }
                 }
             }
@@ -233,6 +238,7 @@ impl GlBuffer {
 
     pub fn destroy(&self) {
         if !self.inner.destroyed.replace(true) {
+            self.inner.ctx.state_cache.borrow_mut().invalidate_buffer(self.inner.id);
             if let Some(raw) = &self.inner.raw {
                 self.inner.ctx.gl.delete_buffer(Some(raw));
             }
@@ -529,6 +535,7 @@ impl GlTextureInner {
         if self.destroyed.replace(true) {
             return;
         }
+        self.ctx.state_cache.borrow_mut().invalidate_texture(self.id);
         self.evict_fbo_cache();
         match &self.backing {
             GlTextureBacking::Texture2D { raw, owned: true, .. }
@@ -683,12 +690,14 @@ impl GlTextureView {
 }
 
 pub(crate) struct GlSamplerInner {
+    pub(crate) id: u64,
     ctx: Rc<GlContext>,
     pub(crate) raw: Option<WebGlSampler>,
 }
 
 impl Drop for GlSamplerInner {
     fn drop(&mut self) {
+        self.ctx.state_cache.borrow_mut().invalidate_sampler(self.id);
         if let Some(raw) = &self.raw {
             self.ctx.gl.delete_sampler(Some(raw));
         }
@@ -776,7 +785,7 @@ impl GlQueue {
         data_layout: TexelCopyBufferLayout,
         size: Extent3d,
     ) {
-        write_texture_impl(&self.inner.ctx.gl, texture, data, data_layout, size);
+        write_texture_impl(&self.inner.ctx, texture, data, data_layout, size);
     }
 
     pub fn copy_external_image_to_texture(
@@ -890,6 +899,7 @@ impl GlQueue {
         }
         gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 4);
         gl.bind_texture(target, None);
+        self.inner.ctx.state_cache.borrow_mut().note_external_texture_unbound(target);
 
         res.map_err(|err| js_error_message(&err))
     }
@@ -954,12 +964,13 @@ impl GlQueue {
 }
 
 pub(crate) fn write_texture_impl(
-    gl: &Gl,
+    ctx: &GlContext,
     texture: TexelCopyTextureInfo<&GlTexture>,
     data: &[u8],
     data_layout: TexelCopyBufferLayout,
     size: Extent3d,
 ) {
+    let gl = &ctx.gl;
     if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
         return;
     }
@@ -1083,6 +1094,7 @@ pub(crate) fn write_texture_impl(
     gl.pixel_storei(Gl::UNPACK_ROW_LENGTH, 0);
     gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 4);
     gl.bind_texture(target, None);
+    ctx.state_cache.borrow_mut().note_external_texture_unbound(target);
 }
 
 fn typed_array_view_for_gl_type(data_type: u32, bytes: &[u8]) -> Option<js_sys::Object> {
@@ -1169,6 +1181,7 @@ impl GlDevice {
                 };
                 gl.buffer_data_with_i32(target, desc.size as i32, gl_usage);
                 gl.bind_buffer(target, None);
+                self.ctx.state_cache.borrow_mut().note_external_buffer_unbound(target);
             }
             buf
         };
@@ -1186,6 +1199,7 @@ impl GlDevice {
 
         GlBuffer {
             inner: Rc::new(GlBufferInner {
+                id: self.ctx.alloc_resource_id(),
                 ctx: Rc::clone(&self.ctx),
                 raw,
                 target,
@@ -1272,6 +1286,7 @@ impl GlDevice {
                             layers as i32,
                         );
                         gl.bind_texture(Gl::TEXTURE_2D_ARRAY, None);
+                        self.ctx.state_cache.borrow_mut().note_external_texture_unbound(Gl::TEXTURE_2D_ARRAY);
                         GlTextureBacking::Texture2DArray { raw: tex }
                     }
                     None => {
@@ -1294,6 +1309,7 @@ impl GlDevice {
                         gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAX_LEVEL, (mips - 1) as i32);
                         gl.tex_storage_2d(Gl::TEXTURE_2D, mips as i32, fmt.internal, w as i32, h as i32);
                         gl.bind_texture(Gl::TEXTURE_2D, None);
+                        self.ctx.state_cache.borrow_mut().note_external_texture_unbound(Gl::TEXTURE_2D);
                         GlTextureBacking::Texture2D {
                             raw: tex,
                             owned: true,
@@ -1356,6 +1372,7 @@ impl GlDevice {
         }
         GlSampler {
             inner: Rc::new(GlSamplerInner {
+                id: self.ctx.alloc_resource_id(),
                 ctx: Rc::clone(&self.ctx),
                 raw,
             }),

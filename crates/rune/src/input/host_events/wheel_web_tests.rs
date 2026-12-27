@@ -852,8 +852,8 @@ fn web_dom_delta_line_scales_by_browser_line_height_and_preserves_pixel_page_and
         sanitize_web_wheel_line,
     };
 
-    assert_eq!(sanitize_web_wheel_line(19.2), 19.2);
-    assert_eq!(sanitize_web_wheel_line(24.0), 24.0);
+    assert_eq!(sanitize_web_wheel_line(19.2), WEB_WHEEL_LINE_DEFAULT);
+    assert_eq!(sanitize_web_wheel_line(40.0), 40.0);
     assert_eq!(sanitize_web_wheel_line(2.0), WEB_WHEEL_LINE_MIN);
     assert_eq!(sanitize_web_wheel_line(500.0), WEB_WHEEL_LINE_MAX);
     for bad in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -867,22 +867,23 @@ fn web_dom_delta_line_scales_by_browser_line_height_and_preserves_pixel_page_and
     assert_eq!(resolve_web_wheel_line(None, false, &mut cache, || { calls += 1; 19.0 }), WEB_WHEEL_LINE_DEFAULT);
     assert_eq!(resolve_web_wheel_line(Some(45.0), true, &mut cache, || { calls += 1; 19.0 }), 45.0);
     assert_eq!((calls, cache), (0, None));
-    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 19.0 }), 19.0);
-    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 28.0 }), 19.0);
-    assert_eq!((calls, cache), (1, Some(19.0)));
+    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 19.0 }), 34.0);
+    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 48.0 }), 34.0);
+    assert_eq!((calls, cache), (1, Some(34.0)));
     cache = None;
-    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 28.0 }), 28.0);
-    assert_eq!((calls, cache), (2, Some(28.0)));
+    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 48.0 }), 48.0);
+    assert_eq!((calls, cache), (2, Some(48.0)));
 
-    // Firefox DOM_DELTA_LINE (deltaY = 3 -> LineDelta(0, -3)) scales to 3 * line_height (~60 px),
-    // invariant across devicePixelRatio, and still glides as a discrete notch.
+    // Firefox DOM_DELTA_LINE (deltaY = 3 -> LineDelta(0, -3)) scales to 3 * 34.0 = 102 px
+    // (matching Chromium's 100 px DOM_DELTA_PIXEL), invariant across devicePixelRatio, and
+    // still glides as a discrete notch.
     let plain = Mods::default();
     let shift = Mods { shift: true, ..Mods::default() };
     let pts = WEB_WHEEL_LINE_DEFAULT;
     for scale in [1.0_f32, 1.25, 1.5, 2.0] {
         let inp = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, scale, plain, false, pts);
         assert!(inp.notch && !inp.precise && inp.ticks == Some(-3.0) && inp.ticks_x == Some(0.0));
-        assert_eq!((inp.dx, inp.dy), (0.0, -60.0), "scale={scale}");
+        assert_eq!((inp.dx, inp.dy), (0.0, -102.0), "scale={scale}");
     }
     let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.25));
     rt.frame(0.0);
@@ -892,17 +893,18 @@ fn web_dom_delta_line_scales_by_browser_line_height_and_preserves_pixel_page_and
     assert!(rt.frame(DT), "Firefox DOM_DELTA_LINE must still ease on WheelCurve");
     assert!(rt.frame(DT));
     let mid = scroll_offset(&rt, "board").0;
-    assert!(mid > 0.0 && mid < 60.0, "expected mid-glide in (0, 60), got {mid}");
+    assert!(mid > 0.0 && mid < 102.0, "expected mid-glide in (0, 102), got {mid}");
     assert!(settle_frames(&mut rt, 60));
-    assert!((scroll_offset(&rt, "board").0 - 60.0).abs() < 1e-2);
+    // 102.0 points * 1.25 scale = 127.5 device px -> rounds to 128 / 1.25 = 102.4 points.
+    assert!((scroll_offset(&rt, "board").0 - 102.4).abs() < 1e-2);
 
     // Horizontal deltaX, Shift+wheel (non-macOS vs macOS), and explicit App::wheel_line override.
     let horiz = web_mouse_wheel_input(MouseScrollDelta::LineDelta(-3.0, 0.0), GesturePhase::Moved, 1.0, plain, false, pts);
-    assert_eq!((horiz.dx, horiz.dy, horiz.ticks.get(), horiz.ticks_x.get()), (-60.0, 0.0, Some(0.0), Some(-3.0)));
+    assert_eq!((horiz.dx, horiz.dy, horiz.ticks.get(), horiz.ticks_x.get()), (-102.0, 0.0, Some(0.0), Some(-3.0)));
     let sh_lin = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, 1.0, shift, false, pts);
-    assert_eq!((sh_lin.dx, sh_lin.dy, sh_lin.unrouted_dy), (-60.0, 0.0, Some(-60.0)));
+    assert_eq!((sh_lin.dx, sh_lin.dy, sh_lin.unrouted_dy), (-102.0, 0.0, Some(-102.0)));
     let sh_mac = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, 1.0, shift, true, pts);
-    assert_eq!((sh_mac.dx, sh_mac.dy, sh_mac.unrouted_dy), (0.0, -60.0, None));
+    assert_eq!((sh_mac.dx, sh_mac.dy, sh_mac.unrouted_dy), (0.0, -102.0, None));
     let custom = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -3.0), GesturePhase::Moved, 1.0, plain, false, 45.0);
     assert_eq!(custom.dy, -135.0);
     let ctrl = Mods { ctrl: true, ..Mods::default() };

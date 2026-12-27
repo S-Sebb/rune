@@ -483,7 +483,13 @@ impl GlDevice {
                     fs_stage,
                     target_slot: Rc::clone(&linked_slot),
                 });
-                let entry = GlCachedProgram::new(prog_key, gl.clone(), program, linked_slot);
+                let entry = GlCachedProgram::new(
+                    self.ctx.alloc_resource_id(),
+                    prog_key,
+                    gl.clone(),
+                    program,
+                    linked_slot,
+                );
                 self.ctx.program_cache.borrow_mut().insert(prog_key, Rc::clone(&entry));
                 entry
             } else {
@@ -497,8 +503,15 @@ impl GlDevice {
                     fs_stage,
                 ) {
                     Ok(bindings) => {
+                        self.ctx.state_cache.borrow_mut().note_program_unbound();
                         *linked_slot.borrow_mut() = Some(bindings);
-                        let entry = GlCachedProgram::new(prog_key, gl.clone(), program, linked_slot);
+                        let entry = GlCachedProgram::new(
+                            self.ctx.alloc_resource_id(),
+                            prog_key,
+                            gl.clone(),
+                            program,
+                            linked_slot,
+                        );
                         self.ctx.program_cache.borrow_mut().insert(prog_key, Rc::clone(&entry));
                         entry
                     }
@@ -775,10 +788,12 @@ impl GlStagedProgram {
         self.finalized = true;
         match res {
             Ok(bindings) => {
+                self.ctx.state_cache.borrow_mut().note_program_unbound();
                 if self.ctx.program_cache.borrow().contains(&self.key) {
                     gl.delete_program(Some(&prog));
                 } else {
                     let entry = GlCachedProgram::new(
+                        self.ctx.alloc_resource_id(),
                         self.key,
                         gl.clone(),
                         prog,

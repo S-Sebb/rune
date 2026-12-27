@@ -29,6 +29,7 @@ use crate::webgpu::next_device_identity;
 use super::pipeline::{GlLinkedBindings, GlStagedProgram, resolve_linked_bindings};
 use super::program_cache::{GlProgramCache, GlProgramKey};
 use super::resources::{GlQueue, GlQueueInner};
+use super::state_cache::GlStateCache;
 use super::surface::GlSurface;
 use super::{clamp_webgl2_limits, classify_webgl2_renderer, gl_const};
 
@@ -69,25 +70,30 @@ pub(crate) const SRGB_PRESENT_FS: &str = "#version 300 es\n\
 /// cycle; `deleted` guards against double `deleteProgram` between `GlContext::destroy_resources`
 /// and `Drop`.
 pub(crate) struct GlCachedProgram {
+    pub(crate) id: u64,
     pub(crate) key: GlProgramKey,
     gl: Gl,
     pub(crate) program: WebGlProgram,
     pub(crate) linked: Rc<RefCell<Option<GlLinkedBindings>>>,
+    pub(crate) last_first_instance: Cell<Option<u32>>,
     pub(crate) deleted: Cell<bool>,
 }
 
 impl GlCachedProgram {
     pub(crate) fn new(
+        id: u64,
         key: GlProgramKey,
         gl: Gl,
         program: WebGlProgram,
         linked: Rc<RefCell<Option<GlLinkedBindings>>>,
     ) -> Rc<Self> {
         Rc::new(Self {
+            id,
             key,
             gl,
             program,
             linked,
+            last_first_instance: Cell::new(None),
             deleted: Cell::new(false),
         })
     }
@@ -209,7 +215,7 @@ pub(crate) struct GlContext {
     pub(crate) pending_links: RefCell<Vec<PendingLink>>,
     pub(crate) pending_fences: RefCell<Vec<PendingFence>>,
     pub(crate) pending_maps: RefCell<Vec<Box<dyn FnOnce() + 'static>>>,
-    pub(crate) shared_vao: Option<WebGlVertexArrayObject>,
+    pub(crate) masked_vaos: RefCell<Vec<(u32, WebGlVertexArrayObject)>>,
     pub(crate) empty_vao: Option<WebGlVertexArrayObject>,
     pub(crate) temp_read_fbo: Option<WebGlFramebuffer>,
     pub(crate) temp_draw_fbo: Option<WebGlFramebuffer>,
@@ -217,8 +223,8 @@ pub(crate) struct GlContext {
     pub(crate) srgb_present_opaque_loc: RefCell<Option<WebGlUniformLocation>>,
     pub(crate) program_cache: RefCell<GlProgramCache<Rc<GlCachedProgram>>>,
     pub(crate) fbo_cache: RefCell<HashMap<FboKey, WebGlFramebuffer>>,
-    pub(crate) active_attrib_mask: Cell<u32>,
-    pub(crate) active_tex_units: Cell<u32>,
+    pub(crate) state_cache: RefCell<GlStateCache>,
+    pub(crate) draw_bufs_single: js_sys::Array,
 }
 
 impl std::fmt::Debug for GlContext {
@@ -240,10 +246,11 @@ impl GlContext {
         has_parallel_compile: bool,
         has_color_buffer_float: bool,
     ) -> Rc<Self> {
-        let shared_vao = gl.create_vertex_array();
         let empty_vao = gl.create_vertex_array();
         let temp_read_fbo = gl.create_framebuffer();
         let temp_draw_fbo = gl.create_framebuffer();
+        let draw_bufs_single = js_sys::Array::new();
+        draw_bufs_single.push(&JsValue::from_f64(f64::from(Gl::COLOR_ATTACHMENT0)));
         Rc::new(Self {
             identity: next_device_identity(),
             gl,
@@ -261,7 +268,7 @@ impl GlContext {
             pending_links: RefCell::new(Vec::new()),
             pending_fences: RefCell::new(Vec::new()),
             pending_maps: RefCell::new(Vec::new()),
-            shared_vao,
+            masked_vaos: RefCell::new(Vec::new()),
             empty_vao,
             temp_read_fbo,
             temp_draw_fbo,
@@ -269,15 +276,19 @@ impl GlContext {
             srgb_present_opaque_loc: RefCell::new(None),
             program_cache: RefCell::new(GlProgramCache::new()),
             fbo_cache: RefCell::new(HashMap::new()),
-            active_attrib_mask: Cell::new(0),
-            active_tex_units: Cell::new(0),
+            state_cache: RefCell::new(GlStateCache::new()),
+            draw_bufs_single,
         })
     }
 
-    pub(crate) fn alloc_texture_id(&self) -> u64 {
+    pub(crate) fn alloc_resource_id(&self) -> u64 {
         let id = self.next_texture_id.get();
         self.next_texture_id.set(id.wrapping_add(1).max(1));
         id
+    }
+
+    pub(crate) fn alloc_texture_id(&self) -> u64 {
+        self.alloc_resource_id()
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -380,6 +391,7 @@ impl GlContext {
                 item.fs_stage,
             ) {
                 Ok(bindings) => {
+                    self.state_cache.borrow_mut().note_program_unbound();
                     *item.target_slot.borrow_mut() = Some(bindings);
                 }
                 Err(err) => {
@@ -421,6 +433,7 @@ impl GlContext {
             item.fs_stage,
         ) {
             Ok(bindings) => {
+                self.state_cache.borrow_mut().note_program_unbound();
                 *item.target_slot.borrow_mut() = Some(bindings);
             }
             Err(err) => {
@@ -440,6 +453,7 @@ impl GlContext {
             self.gl.use_program(Some(&prog));
             self.gl.uniform1i(Some(&loc), 0);
             self.gl.use_program(None);
+            self.state_cache.borrow_mut().note_program_unbound();
         }
         let opaque_loc = self.gl.get_uniform_location(&prog, "force_opaque");
         if let Some(old) = self.srgb_present_program.borrow_mut().replace(prog.clone()) {
@@ -479,6 +493,7 @@ impl GlContext {
         for (_, cached) in self.program_cache.borrow_mut().drain() {
             cached.delete_once();
         }
+        self.state_cache.borrow_mut().reset_all();
         for (_, fbo) in self.fbo_cache.borrow_mut().drain() {
             self.gl.delete_framebuffer(Some(&fbo));
         }
@@ -492,8 +507,8 @@ impl GlContext {
         if let Some(fbo) = &self.temp_draw_fbo {
             self.gl.delete_framebuffer(Some(fbo));
         }
-        if let Some(vao) = &self.shared_vao {
-            self.gl.delete_vertex_array(Some(vao));
+        for (_, vao) in self.masked_vaos.borrow_mut().drain(..) {
+            self.gl.delete_vertex_array(Some(&vao));
         }
         if let Some(vao) = &self.empty_vao {
             self.gl.delete_vertex_array(Some(vao));

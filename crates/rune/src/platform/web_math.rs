@@ -692,15 +692,18 @@ pub(crate) fn web_autoscroll_enabled_from_hint(hint: &str) -> bool {
     web_autoscroll_enabled(uad, plat, ua, mobile)
 }
 
-/// Fallback CSS pixels per `WheelEvent.DOM_DELTA_LINE` unit when browser layout measurement is
-/// unavailable (matches a default 16 px `line-height: normal` line, ~19–20 CSS px).
-pub(crate) const WEB_WHEEL_LINE_DEFAULT: f32 = 20.0;
-pub(crate) const WEB_WHEEL_LINE_MIN: f32 = 8.0;
+/// Default CSS pixels per `WheelEvent.DOM_DELTA_LINE` unit (matches `LINE_POINTS` on `wasm32`:
+/// Firefox/Zen `deltaY = 3` per notch -> `3 * 34.0 = 102 CSS px`, matching Chromium's `100 px`
+/// `DOM_DELTA_PIXEL` and native browser scroll distance).
+pub(crate) const WEB_WHEEL_LINE_DEFAULT: f32 = 34.0;
+pub(crate) const WEB_WHEEL_LINE_MIN: f32 = 34.0;
 pub(crate) const WEB_WHEEL_LINE_MAX: f32 = 128.0;
 
 /// Sanitizes a measured browser CSS line height for `DOM_DELTA_LINE` scaling: non-finite or
 /// non-positive readings fall back to [`WEB_WHEEL_LINE_DEFAULT`]; positive finite readings clamp
-/// to `[WEB_WHEEL_LINE_MIN, WEB_WHEEL_LINE_MAX]`.
+/// to `[WEB_WHEEL_LINE_MIN, WEB_WHEEL_LINE_MAX]` so standard 16 px default lines (~18–20 CSS px)
+/// floor at `34.0 CSS px/line` (`102 px` per 3-line notch) while larger accessibility fonts still
+/// scale up.
 pub(crate) fn sanitize_web_wheel_line(measured_px: f32) -> f32 {
     if measured_px.is_finite() && measured_px > 0.0 {
         measured_px.clamp(WEB_WHEEL_LINE_MIN, WEB_WHEEL_LINE_MAX)

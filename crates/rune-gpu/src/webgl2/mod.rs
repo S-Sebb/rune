@@ -13,6 +13,7 @@ pub mod pipeline;
 pub mod program_cache;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
 pub mod resources;
+pub mod state_cache;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
 pub mod surface;
 
@@ -162,6 +163,11 @@ pub(crate) mod gl_const {
     pub const UNMASKED_RENDERER_WEBGL: u32 = 0x9246;
     #[allow(dead_code)]
     pub const COMPLETION_STATUS_KHR: u32 = 0x91B1;
+
+    pub const ARRAY_BUFFER: u32 = 0x8892;
+    pub const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
+    pub const TEXTURE_2D: u32 = 0x0DE1;
+    pub const TEXTURE_2D_ARRAY: u32 = 0x8C1A;
 }
 
 const SOFTWARE_RENDERER_TOKENS: &[&str] = &[

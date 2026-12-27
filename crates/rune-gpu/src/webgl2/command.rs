@@ -23,10 +23,48 @@ use super::pipeline::{GlBindGroup, GlBoundResource, GlComputePipeline, GlRenderP
 use super::resources::{
     GlBuffer, GlBufferSlice, GlTexture, GlTextureBacking, GlTextureView, write_texture_impl,
 };
+use super::state_cache::{BoundVao, CachedVertexAttrib, GlStateCache};
 use super::{
     blend_factor_to_gl, blend_op_to_gl, compare_func_to_gl, index_format_to_gl, stencil_op_to_gl,
     texture_format_to_gl,
 };
+
+/// Small inline dynamic-offset storage so `RenderPass::set_bind_group` avoids heap allocation for
+/// the common `<= 4` dynamic UBO offsets case.
+pub(crate) struct InlineOffsets {
+    len: u8,
+    inline: [DynamicOffset; 4],
+    overflow: Option<Vec<DynamicOffset>>,
+}
+
+impl InlineOffsets {
+    #[inline]
+    fn from_slice(offsets: &[DynamicOffset]) -> Self {
+        if offsets.len() <= 4 {
+            let mut inline = [0u32; 4];
+            inline[..offsets.len()].copy_from_slice(offsets);
+            Self {
+                len: offsets.len() as u8,
+                inline,
+                overflow: None,
+            }
+        } else {
+            Self {
+                len: 0,
+                inline: [0; 4],
+                overflow: Some(offsets.to_vec()),
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[DynamicOffset] {
+        match &self.overflow {
+            Some(v) => v.as_slice(),
+            None => &self.inline[..self.len as usize],
+        }
+    }
+}
 
 pub(crate) struct GlPendingBufferMap {
     pub(crate) buffer: GlBuffer,
@@ -56,7 +94,7 @@ pub(crate) enum GlPassOp {
     SetBindGroup {
         index: u32,
         bind_group: Option<GlBindGroup>,
-        offsets: Vec<DynamicOffset>,
+        offsets: InlineOffsets,
     },
     SetVertexBuffer {
         slot: u32,
@@ -434,7 +472,7 @@ impl GlRenderPass<'_> {
         self.ops.push(GlPassOp::SetBindGroup {
             index,
             bind_group: bind_group.cloned(),
-            offsets: offsets.to_vec(),
+            offsets: InlineOffsets::from_slice(offsets),
         });
     }
 
@@ -677,7 +715,7 @@ pub(crate) fn execute_command_buffer(ctx: &GlContext, commands: &[GlCommand]) {
             GlCommand::CopyBufferToTexture { src, src_layout, dst, dst_mip, dst_origin, size } => {
                 let bytes = src.inner.ensure_cpu_vec();
                 write_texture_impl(
-                    &ctx.gl,
+                    ctx,
                     TexelCopyTextureInfo {
                         texture: dst,
                         mip_level: *dst_mip,
@@ -818,6 +856,7 @@ fn execute_copy_texture_to_buffer(
         gl.bind_buffer(dst.inner.target, Some(raw));
         gl.buffer_sub_data_with_i32_and_u8_array(dst.inner.target, 0, cpu);
         gl.bind_buffer(dst.inner.target, None);
+        ctx.state_cache.borrow_mut().note_external_buffer_unbound(dst.inner.target);
     }
 }
 
@@ -862,6 +901,50 @@ fn execute_copy_texture_to_texture(
     gl.framebuffer_texture_2d(Gl::DRAW_FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Gl::TEXTURE_2D, None, 0);
     gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
     gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
+    ctx.state_cache.borrow_mut().note_after_copy_tex_to_tex();
+}
+
+#[inline]
+fn set_cap(gl: &Gl, cap: u32, enabled: bool) {
+    if enabled {
+        gl.enable(cap);
+    } else {
+        gl.disable(cap);
+    }
+}
+
+#[inline]
+fn apply_color_mask(gl: &Gl, cache: &mut GlStateCache, wm: ColorWrites) {
+    let bits = wm.bits() as u8;
+    if cache.need_color_mask(bits) {
+        gl.color_mask(
+            wm.contains(ColorWrites::RED),
+            wm.contains(ColorWrites::GREEN),
+            wm.contains(ColorWrites::BLUE),
+            wm.contains(ColorWrites::ALPHA),
+        );
+    }
+}
+
+#[inline]
+fn apply_scissor_enabled(gl: &Gl, cache: &mut GlStateCache, enabled: bool) {
+    if cache.need_scissor_enabled(enabled) {
+        set_cap(gl, Gl::SCISSOR_TEST, enabled);
+    }
+}
+
+#[inline]
+fn apply_viewport(gl: &Gl, cache: &mut GlStateCache, x: i32, y: i32, w: i32, h: i32) {
+    if cache.need_viewport(x, y, w, h) {
+        gl.viewport(x, y, w, h);
+    }
+}
+
+#[inline]
+fn apply_depth_range(gl: &Gl, cache: &mut GlStateCache, min_depth: f32, max_depth: f32) {
+    if cache.need_depth_range(min_depth, max_depth) {
+        gl.depth_range(min_depth, max_depth);
+    }
 }
 
 fn execute_render_pass(
@@ -896,20 +979,27 @@ fn execute_render_pass(
     unbind_active_textures(ctx);
 
     gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fbo));
-    let draw_bufs = js_sys::Array::new();
-    for (i, att) in colors.iter().enumerate() {
-        let val = if att.is_some() {
-            Gl::COLOR_ATTACHMENT0 + i as u32
-        } else {
-            Gl::NONE
-        };
-        draw_bufs.push(&wasm_bindgen::JsValue::from_f64(f64::from(val)));
+    if colors.len() == 1 && colors[0].is_some() {
+        gl.draw_buffers(&ctx.draw_bufs_single);
+    } else {
+        let draw_bufs = js_sys::Array::new();
+        for (i, att) in colors.iter().enumerate() {
+            let val = if att.is_some() {
+                Gl::COLOR_ATTACHMENT0 + i as u32
+            } else {
+                Gl::NONE
+            };
+            draw_bufs.push(&wasm_bindgen::JsValue::from_f64(f64::from(val)));
+        }
+        gl.draw_buffers(&draw_bufs);
     }
-    gl.draw_buffers(&draw_bufs);
 
     // Clear attachments (MUST disable SCISSOR_TEST and enable write masks first!).
-    gl.disable(Gl::SCISSOR_TEST);
-    gl.color_mask(true, true, true, true);
+    {
+        let mut cache = ctx.state_cache.borrow_mut();
+        apply_scissor_enabled(gl, &mut cache, false);
+        apply_color_mask(gl, &mut cache, ColorWrites::ALL);
+    }
     if colors.len() == 1 {
         if let Some(c0) = &colors[0]
             && let LoadOp::Clear(col) = c0.ops.load
@@ -935,14 +1025,18 @@ fn execute_render_pass(
         if let Some(d_ops) = ds.depth_ops
             && let LoadOp::Clear(val) = d_ops.load
         {
-            gl.depth_mask(true);
+            if ctx.state_cache.borrow_mut().need_depth_mask(true) {
+                gl.depth_mask(true);
+            }
             gl.clear_depth(val);
             mask |= Gl::DEPTH_BUFFER_BIT;
         }
         if let Some(s_ops) = ds.stencil_ops
             && let LoadOp::Clear(val) = s_ops.load
         {
-            gl.stencil_mask(0xff);
+            if ctx.state_cache.borrow_mut().need_stencil_write_mask(0xff) {
+                gl.stencil_mask(0xff);
+            }
             gl.clear_stencil(val as i32);
             mask |= Gl::STENCIL_BUFFER_BIT;
         }
@@ -952,9 +1046,11 @@ fn execute_render_pass(
     }
 
     // Default viewport covers the full render target; scissor starts disabled.
-    gl.viewport(0, 0, target_w as i32, target_h as i32);
-    gl.depth_range(0.0, 1.0);
-    gl.bind_vertex_array(ctx.shared_vao.as_ref());
+    {
+        let mut cache = ctx.state_cache.borrow_mut();
+        apply_viewport(gl, &mut cache, 0, 0, target_w as i32, target_h as i32);
+        apply_depth_range(gl, &mut cache, 0.0, 1.0);
+    }
 
     let mut cur_pipeline: Option<&GlRenderPipeline> = None;
     let mut pipeline_dirty = false;
@@ -966,8 +1062,10 @@ fn execute_render_pass(
     for op in ops {
         match op {
             GlPassOp::SetPipeline(pipe) => {
-                cur_pipeline = Some(pipe);
-                pipeline_dirty = true;
+                if cur_pipeline != Some(pipe) {
+                    cur_pipeline = Some(pipe);
+                    pipeline_dirty = true;
+                }
             }
             GlPassOp::SetBindGroup { index, bind_group, offsets } => {
                 let idx = *index as usize;
@@ -985,33 +1083,41 @@ fn execute_render_pass(
                 index_buffer = Some((buffer, *offset, *format));
             }
             GlPassOp::SetViewport { x, y, w, h, min_depth, max_depth } => {
-                gl.viewport(*x as i32, *y as i32, *w as i32, *h as i32);
-                gl.depth_range(*min_depth, *max_depth);
+                let mut cache = ctx.state_cache.borrow_mut();
+                apply_viewport(gl, &mut cache, *x as i32, *y as i32, *w as i32, *h as i32);
+                apply_depth_range(gl, &mut cache, *min_depth, *max_depth);
             }
             GlPassOp::SetScissor { x, y, w, h } => {
-                gl.enable(Gl::SCISSOR_TEST);
-                gl.scissor(*x as i32, *y as i32, *w as i32, *h as i32);
+                let mut cache = ctx.state_cache.borrow_mut();
+                apply_scissor_enabled(gl, &mut cache, true);
+                let (sx, sy, sw, sh) = (*x as i32, *y as i32, *w as i32, *h as i32);
+                if cache.need_scissor_rect(sx, sy, sw, sh) {
+                    gl.scissor(sx, sy, sw, sh);
+                }
             }
             GlPassOp::SetBlendConstant(c) => {
-                gl.blend_color(c.r as f32, c.g as f32, c.b as f32, c.a as f32);
+                let (r, g, b, a) = (c.r as f32, c.g as f32, c.b as f32, c.a as f32);
+                if ctx.state_cache.borrow_mut().need_blend_color(r, g, b, a) {
+                    gl.blend_color(r, g, b, a);
+                }
             }
             GlPassOp::SetStencilReference(r) => {
-                stencil_ref = *r;
-                if let Some(pipe) = cur_pipeline
-                    && let Some(ds) = &pipe.inner.depth_stencil
-                {
-                    gl.stencil_func_separate(
-                        Gl::FRONT,
-                        compare_func_to_gl(ds.stencil.front.compare),
-                        stencil_ref as i32,
-                        ds.stencil.read_mask,
-                    );
-                    gl.stencil_func_separate(
-                        Gl::BACK,
-                        compare_func_to_gl(ds.stencil.back.compare),
-                        stencil_ref as i32,
-                        ds.stencil.read_mask,
-                    );
+                if stencil_ref != *r {
+                    stencil_ref = *r;
+                    if let Some(pipe) = cur_pipeline
+                        && let Some(ds) = &pipe.inner.depth_stencil
+                        && ds.stencil.is_enabled()
+                    {
+                        let mut cache = ctx.state_cache.borrow_mut();
+                        let ff = compare_func_to_gl(ds.stencil.front.compare);
+                        if cache.need_stencil_front_func(ff, stencil_ref as i32, ds.stencil.read_mask) {
+                            gl.stencil_func_separate(Gl::FRONT, ff, stencil_ref as i32, ds.stencil.read_mask);
+                        }
+                        let bf = compare_func_to_gl(ds.stencil.back.compare);
+                        if cache.need_stencil_back_func(bf, stencil_ref as i32, ds.stencil.read_mask) {
+                            gl.stencil_func_separate(Gl::BACK, bf, stencil_ref as i32, ds.stencil.read_mask);
+                        }
+                    }
                 }
             }
             GlPassOp::Draw { vertices, instances } => {
@@ -1062,7 +1168,9 @@ fn execute_render_pass(
                     continue;
                 }
                 let Some(ib_raw) = &ib.inner.raw else { continue };
-                gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(ib_raw));
+                if ctx.state_cache.borrow_mut().need_element_buffer(ib.inner.id) {
+                    gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(ib_raw));
+                }
                 let (gl_idx_ty, elem_bytes) = index_format_to_gl(ib_fmt);
                 let byte_offset = ib_off + u64::from(indices.start) * elem_bytes;
                 gl.draw_elements_instanced_with_i32(
@@ -1077,20 +1185,48 @@ fn execute_render_pass(
     }
 
     unbind_active_textures(ctx);
-    gl.bind_vertex_array(None);
-    gl.use_program(None);
-    gl.disable(Gl::SCISSOR_TEST);
+    {
+        let mut cache = ctx.state_cache.borrow_mut();
+        if cache.need_vao(BoundVao::None) {
+            gl.bind_vertex_array(None);
+        }
+        if cache.need_program(0) {
+            gl.use_program(None);
+        }
+        apply_scissor_enabled(gl, &mut cache, false);
+    }
     gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
 }
 
 fn unbind_active_textures(ctx: &GlContext) {
     let gl = &ctx.gl;
-    let count = ctx.active_tex_units.replace(0);
-    for unit in 0..count {
-        gl.active_texture(Gl::TEXTURE0 + unit);
-        gl.bind_texture(Gl::TEXTURE_2D, None);
-        gl.bind_texture(Gl::TEXTURE_2D_ARRAY, None);
-        gl.bind_sampler(unit, None);
+    let mut cache = ctx.state_cache.borrow_mut();
+    let (m2d, m2da, high) = cache.take_bound_textures_for_unbind();
+    let any = m2d | m2da;
+    if any != 0 {
+        let mut bits = any;
+        while bits != 0 {
+            let u = bits.trailing_zeros();
+            if cache.need_active_texture(u) {
+                gl.active_texture(Gl::TEXTURE0 + u);
+            }
+            if (m2d & (1u16 << u)) != 0 {
+                gl.bind_texture(Gl::TEXTURE_2D, None);
+            }
+            if (m2da & (1u16 << u)) != 0 {
+                gl.bind_texture(Gl::TEXTURE_2D_ARRAY, None);
+            }
+            bits &= bits - 1;
+        }
+    }
+    if high > super::state_cache::MAX_CACHED_TEX_UNITS as u32 {
+        for u in (super::state_cache::MAX_CACHED_TEX_UNITS as u32)..high {
+            if cache.need_active_texture(u) {
+                gl.active_texture(Gl::TEXTURE0 + u);
+            }
+            gl.bind_texture(Gl::TEXTURE_2D, None);
+            gl.bind_texture(Gl::TEXTURE_2D_ARRAY, None);
+        }
     }
 }
 
@@ -1114,7 +1250,7 @@ fn prepare_draw(
     let prog = &cached_prog.program;
     let gl = &ctx.gl;
 
-    // Ensure deferred link (if any) has been finalized before binding, reporting any link errors.
+    // Ensure deferred link (if any) has been finalized before binding (before borrowing state_cache).
     if cached_prog.linked.borrow().is_none() {
         let (_, link_err, _) = ctx.poll_deferred_links();
         if let Some(err) = link_err {
@@ -1129,46 +1265,56 @@ fn prepare_draw(
         return false;
     };
 
+    let mut cache = ctx.state_cache.borrow_mut();
+
     if *pipeline_dirty {
         *pipeline_dirty = false;
-        gl.use_program(Some(prog));
+        if cache.need_program(cached_prog.id) {
+            gl.use_program(Some(prog));
+        }
 
         // Culling & winding.
         if let Some(cull) = pipe.inner.cull_mode {
-            gl.enable(Gl::CULL_FACE);
-            gl.cull_face(cull);
-        } else {
+            if cache.need_cull_enabled(true) {
+                gl.enable(Gl::CULL_FACE);
+            }
+            if cache.need_cull_face(cull) {
+                gl.cull_face(cull);
+            }
+        } else if cache.need_cull_enabled(false) {
             gl.disable(Gl::CULL_FACE);
         }
-        gl.front_face(pipe.inner.front_face);
+        if cache.need_front_face(pipe.inner.front_face) {
+            gl.front_face(pipe.inner.front_face);
+        }
 
         // Blend & color write mask (WebGL2 applies target 0 state globally; MRT shares blend).
         if let Some(Some(ct0)) = pipe.inner.color_targets.first() {
-            let wm = ct0.write_mask;
-            gl.color_mask(
-                wm.contains(ColorWrites::RED),
-                wm.contains(ColorWrites::GREEN),
-                wm.contains(ColorWrites::BLUE),
-                wm.contains(ColorWrites::ALPHA),
-            );
+            apply_color_mask(gl, &mut cache, ct0.write_mask);
             if let Some(blend) = &ct0.blend {
-                gl.enable(Gl::BLEND);
-                gl.blend_func_separate(
-                    blend_factor_to_gl(blend.color.src_factor),
-                    blend_factor_to_gl(blend.color.dst_factor),
-                    blend_factor_to_gl(blend.alpha.src_factor),
-                    blend_factor_to_gl(blend.alpha.dst_factor),
-                );
-                gl.blend_equation_separate(
-                    blend_op_to_gl(blend.color.operation),
-                    blend_op_to_gl(blend.alpha.operation),
-                );
-            } else {
+                if cache.need_blend_enabled(true) {
+                    gl.enable(Gl::BLEND);
+                }
+                let src_c = blend_factor_to_gl(blend.color.src_factor);
+                let dst_c = blend_factor_to_gl(blend.color.dst_factor);
+                let src_a = blend_factor_to_gl(blend.alpha.src_factor);
+                let dst_a = blend_factor_to_gl(blend.alpha.dst_factor);
+                if cache.need_blend_func(src_c, dst_c, src_a, dst_a) {
+                    gl.blend_func_separate(src_c, dst_c, src_a, dst_a);
+                }
+                let op_c = blend_op_to_gl(blend.color.operation);
+                let op_a = blend_op_to_gl(blend.alpha.operation);
+                if cache.need_blend_eq(op_c, op_a) {
+                    gl.blend_equation_separate(op_c, op_a);
+                }
+            } else if cache.need_blend_enabled(false) {
                 gl.disable(Gl::BLEND);
             }
         } else {
-            gl.color_mask(false, false, false, false);
-            gl.disable(Gl::BLEND);
+            apply_color_mask(gl, &mut cache, ColorWrites::empty());
+            if cache.need_blend_enabled(false) {
+                gl.disable(Gl::BLEND);
+            }
         }
 
         // Depth & stencil state.
@@ -1176,58 +1322,85 @@ fn prepare_draw(
             let depth_write = ds.depth_write_enabled.unwrap_or(false);
             let depth_cmp = ds.depth_compare.unwrap_or(crate::types::CompareFunction::Always);
             if depth_write || depth_cmp != crate::types::CompareFunction::Always {
-                gl.enable(Gl::DEPTH_TEST);
-                gl.depth_mask(depth_write);
-                gl.depth_func(compare_func_to_gl(depth_cmp));
+                if cache.need_depth_test(true) {
+                    gl.enable(Gl::DEPTH_TEST);
+                }
+                if cache.need_depth_mask(depth_write) {
+                    gl.depth_mask(depth_write);
+                }
+                let df = compare_func_to_gl(depth_cmp);
+                if cache.need_depth_func(df) {
+                    gl.depth_func(df);
+                }
             } else {
-                gl.disable(Gl::DEPTH_TEST);
-                gl.depth_mask(false);
+                if cache.need_depth_test(false) {
+                    gl.disable(Gl::DEPTH_TEST);
+                }
+                if cache.need_depth_mask(false) {
+                    gl.depth_mask(false);
+                }
             }
             if ds.stencil.is_enabled() {
-                gl.enable(Gl::STENCIL_TEST);
-                gl.stencil_mask(ds.stencil.write_mask);
-                gl.stencil_func_separate(
-                    Gl::FRONT,
-                    compare_func_to_gl(ds.stencil.front.compare),
-                    stencil_ref as i32,
-                    ds.stencil.read_mask,
-                );
-                gl.stencil_op_separate(
-                    Gl::FRONT,
-                    stencil_op_to_gl(ds.stencil.front.fail_op),
-                    stencil_op_to_gl(ds.stencil.front.depth_fail_op),
-                    stencil_op_to_gl(ds.stencil.front.pass_op),
-                );
-                gl.stencil_func_separate(
-                    Gl::BACK,
-                    compare_func_to_gl(ds.stencil.back.compare),
-                    stencil_ref as i32,
-                    ds.stencil.read_mask,
-                );
-                gl.stencil_op_separate(
-                    Gl::BACK,
-                    stencil_op_to_gl(ds.stencil.back.fail_op),
-                    stencil_op_to_gl(ds.stencil.back.depth_fail_op),
-                    stencil_op_to_gl(ds.stencil.back.pass_op),
-                );
-            } else {
+                if cache.need_stencil_test(true) {
+                    gl.enable(Gl::STENCIL_TEST);
+                }
+                if cache.need_stencil_write_mask(ds.stencil.write_mask) {
+                    gl.stencil_mask(ds.stencil.write_mask);
+                }
+                let ff = compare_func_to_gl(ds.stencil.front.compare);
+                if cache.need_stencil_front_func(ff, stencil_ref as i32, ds.stencil.read_mask) {
+                    gl.stencil_func_separate(Gl::FRONT, ff, stencil_ref as i32, ds.stencil.read_mask);
+                }
+                let f_fail = stencil_op_to_gl(ds.stencil.front.fail_op);
+                let f_zfail = stencil_op_to_gl(ds.stencil.front.depth_fail_op);
+                let f_pass = stencil_op_to_gl(ds.stencil.front.pass_op);
+                if cache.need_stencil_front_op(f_fail, f_zfail, f_pass) {
+                    gl.stencil_op_separate(Gl::FRONT, f_fail, f_zfail, f_pass);
+                }
+                let bf = compare_func_to_gl(ds.stencil.back.compare);
+                if cache.need_stencil_back_func(bf, stencil_ref as i32, ds.stencil.read_mask) {
+                    gl.stencil_func_separate(Gl::BACK, bf, stencil_ref as i32, ds.stencil.read_mask);
+                }
+                let b_fail = stencil_op_to_gl(ds.stencil.back.fail_op);
+                let b_zfail = stencil_op_to_gl(ds.stencil.back.depth_fail_op);
+                let b_pass = stencil_op_to_gl(ds.stencil.back.pass_op);
+                if cache.need_stencil_back_op(b_fail, b_zfail, b_pass) {
+                    gl.stencil_op_separate(Gl::BACK, b_fail, b_zfail, b_pass);
+                }
+            } else if cache.need_stencil_test(false) {
                 gl.disable(Gl::STENCIL_TEST);
             }
             if ds.bias.constant != 0 || ds.bias.slope_scale != 0.0 {
-                gl.enable(Gl::POLYGON_OFFSET_FILL);
-                gl.polygon_offset(ds.bias.slope_scale, ds.bias.constant as f32);
-            } else {
+                if cache.need_polygon_offset_enabled(true) {
+                    gl.enable(Gl::POLYGON_OFFSET_FILL);
+                }
+                let units = ds.bias.constant as f32;
+                if cache.need_polygon_offset(ds.bias.slope_scale, units) {
+                    gl.polygon_offset(ds.bias.slope_scale, units);
+                }
+            } else if cache.need_polygon_offset_enabled(false) {
                 gl.disable(Gl::POLYGON_OFFSET_FILL);
             }
         } else {
-            gl.disable(Gl::DEPTH_TEST);
-            gl.depth_mask(false);
-            gl.disable(Gl::STENCIL_TEST);
-            gl.disable(Gl::POLYGON_OFFSET_FILL);
+            if cache.need_depth_test(false) {
+                gl.disable(Gl::DEPTH_TEST);
+            }
+            if cache.need_depth_mask(false) {
+                gl.depth_mask(false);
+            }
+            if cache.need_stencil_test(false) {
+                gl.disable(Gl::STENCIL_TEST);
+            }
+            if cache.need_polygon_offset_enabled(false) {
+                gl.disable(Gl::POLYGON_OFFSET_FILL);
+            }
         }
+    } else if cache.need_program(cached_prog.id) {
+        // Guard against any external unbind (e.g. deferred link finalization) between draws.
+        gl.use_program(Some(prog));
     }
 
-    // Bind UBOs.
+    // Bind UBOs (cached per binding unit).
     for ubo in &linked.ubo_slots {
         let Some((bg, dyn_offsets)) = bind_groups.get(ubo.group as usize).and_then(|o| *o) else {
             continue;
@@ -1244,7 +1417,9 @@ fn prepare_draw(
         let eff_offset = offset.saturating_add(dyn_off);
         let remaining = buffer.size().saturating_sub(eff_offset);
         let eff_size = size.map_or(remaining, |s| s.get().min(remaining));
-        if eff_size > 0 {
+        if eff_size > 0
+            && cache.need_ubo(ubo.ubo_index, buffer.inner.id, eff_offset as i32, eff_size as i32)
+        {
             gl.bind_buffer_range_with_i32_and_i32(
                 Gl::UNIFORM_BUFFER,
                 ubo.ubo_index,
@@ -1255,8 +1430,7 @@ fn prepare_draw(
         }
     }
 
-    // Bind textures & samplers.
-    let mut max_unit = ctx.active_tex_units.get();
+    // Bind textures & samplers (cached per unit; skip activeTexture when unchanged).
     for ts in &linked.tex_slots {
         let Some((t_bg, _)) = bind_groups.get(ts.tex_group as usize).and_then(|o| *o) else {
             continue;
@@ -1268,54 +1442,110 @@ fn prepare_draw(
             continue;
         };
         let target = view.texture.inner.gl_target();
-        gl.active_texture(Gl::TEXTURE0 + ts.unit);
-        gl.bind_texture(target, Some(raw_tex));
+        let tex_id = view.texture.inner.id;
 
-        // Update BASE_LEVEL / MAX_LEVEL when a view restricts the mip range (e.g. mipmap pass).
         let want_base = view.base_mip_level;
         let want_max = want_base
             .saturating_add(view.mip_level_count)
             .saturating_sub(1)
             .min(view.texture.mip_level_count().saturating_sub(1));
-        if view.texture.inner.mip_range.get() != (want_base, want_max) {
-            gl.tex_parameteri(target, Gl::TEXTURE_BASE_LEVEL, want_base as i32);
-            gl.tex_parameteri(target, Gl::TEXTURE_MAX_LEVEL, want_max as i32);
-            view.texture.inner.mip_range.set((want_base, want_max));
+        let need_mip = view.texture.inner.mip_range.get() != (want_base, want_max);
+        let need_bind = cache.need_texture(ts.unit, target, tex_id);
+
+        if need_bind || need_mip {
+            if cache.need_active_texture(ts.unit) {
+                gl.active_texture(Gl::TEXTURE0 + ts.unit);
+            }
+            if need_bind {
+                gl.bind_texture(target, Some(raw_tex));
+            }
+            if need_mip {
+                gl.tex_parameteri(target, Gl::TEXTURE_BASE_LEVEL, want_base as i32);
+                gl.tex_parameteri(target, Gl::TEXTURE_MAX_LEVEL, want_max as i32);
+                view.texture.inner.mip_range.set((want_base, want_max));
+            }
         }
 
         if ts.samp_group != u8::MAX {
             if let Some((s_bg, _)) = bind_groups.get(ts.samp_group as usize).and_then(|o| *o)
                 && let Some(GlBoundResource::Sampler(samp)) = s_bg.get(u32::from(ts.samp_binding))
             {
-                gl.bind_sampler(ts.unit, samp.inner.raw.as_ref());
-            } else {
+                let samp_id = if samp.inner.raw.is_some() { samp.inner.id } else { 0 };
+                if cache.need_sampler(ts.unit, samp_id) {
+                    gl.bind_sampler(ts.unit, samp.inner.raw.as_ref());
+                }
+            } else if cache.need_sampler(ts.unit, 0) {
                 gl.bind_sampler(ts.unit, None);
             }
-        } else {
+        } else if cache.need_sampler(ts.unit, 0) {
             gl.bind_sampler(ts.unit, None);
         }
-        max_unit = max_unit.max(ts.unit + 1);
     }
-    ctx.active_tex_units.set(max_unit);
 
     // Update `naga_vs_first_instance` uniform when used (e.g. BACKDROP_BLIT_WGSL).
-    if let Some(loc) = &linked.first_instance_loc {
+    if let Some(loc) = &linked.first_instance_loc
+        && cached_prog.last_first_instance.get() != Some(first_instance)
+    {
         gl.uniform1ui(Some(loc), first_instance);
+        cached_prog.last_first_instance.set(Some(first_instance));
     }
 
-    // Configure vertex attributes on the shared VAO (including `first_instance` byte offset for
-    // `VertexStepMode::Instance` streams and `base_vertex` for `VertexStepMode::Vertex`).
+    // Configure vertex attributes using a dedicated VAO per unique `bound_mask` so switching
+    // between Windfoil uber, CompactGlyph, and fullscreen blit passes never churns
+    // `enableVertexAttribArray` / `disableVertexAttribArray` or overwrites another layout's slots.
     let want_mask = pipe.inner.vertex_attr_mask;
-    let prev_mask = ctx.active_attrib_mask.get();
-    let disable_mask = prev_mask & !want_mask;
-    if disable_mask != 0 {
-        for loc in 0..32u32 {
-            if (disable_mask & (1u32 << loc)) != 0 {
-                gl.disable_vertex_attrib_array(loc);
+    if want_mask == 0 {
+        if cache.need_vao(BoundVao::Empty) {
+            gl.bind_vertex_array(ctx.empty_vao.as_ref());
+        }
+        return true;
+    }
+
+    let mut bound_mask = 0u32;
+    for vb_desc in &pipe.inner.vertex_buffers {
+        if vertex_buffers
+            .get(vb_desc.slot as usize)
+            .and_then(|o| *o)
+            .is_some_and(|(vb, _)| vb.inner.raw.is_some())
+        {
+            for attr in &vb_desc.attrs {
+                if attr.location < 32 && (want_mask & (1u32 << attr.location)) != 0 {
+                    bound_mask |= 1u32 << attr.location;
+                }
             }
         }
     }
-    let mut enabled_mask = 0u32;
+
+    if bound_mask == 0 {
+        if cache.need_vao(BoundVao::Empty) {
+            gl.bind_vertex_array(ctx.empty_vao.as_ref());
+        }
+        return true;
+    }
+
+    let vao_slot = {
+        let mut vaos = ctx.masked_vaos.borrow_mut();
+        if let Some((slot, (_, vao))) = vaos.iter().enumerate().find(|(_, (m, _))| *m == bound_mask) {
+            if cache.need_vao(BoundVao::Slot(slot)) {
+                gl.bind_vertex_array(Some(vao));
+            }
+            slot
+        } else {
+            let Some(vao) = gl.create_vertex_array() else {
+                return false;
+            };
+            gl.bind_vertex_array(Some(&vao));
+            let mut bits = bound_mask;
+            while bits != 0 {
+                let loc = bits.trailing_zeros();
+                gl.enable_vertex_attrib_array(loc);
+                bits &= bits - 1;
+            }
+            vaos.push((bound_mask, vao));
+            cache.register_vao_slot(bound_mask)
+        }
+    };
+
     for vb_desc in &pipe.inner.vertex_buffers {
         let Some((vb, vb_offset)) = vertex_buffers.get(vb_desc.slot as usize).and_then(|o| *o) else {
             continue;
@@ -1336,37 +1566,50 @@ fn prepare_draw(
             VertexStepMode::Vertex => 0u32,
         };
         let base_off = vb_offset.saturating_add(step_offset);
-        gl.bind_buffer(Gl::ARRAY_BUFFER, Some(raw_vb));
+        let stride = vb_desc.array_stride as i32;
+        let buf_id = vb.inner.id;
+
         for attr in &vb_desc.attrs {
-            if attr.location >= 32 || (want_mask & (1u32 << attr.location)) == 0 {
+            if attr.location >= 32 || (bound_mask & (1u32 << attr.location)) == 0 {
                 continue;
             }
-            if (prev_mask & (1u32 << attr.location)) == 0 {
-                gl.enable_vertex_attrib_array(attr.location);
-            }
             let ptr_off = base_off.saturating_add(attr.offset) as i32;
-            if attr.fmt.integer {
-                gl.vertex_attrib_i_pointer_with_i32(
-                    attr.location,
-                    attr.fmt.size,
-                    attr.fmt.gl_type,
-                    vb_desc.array_stride as i32,
-                    ptr_off,
-                );
-            } else {
-                gl.vertex_attrib_pointer_with_i32(
-                    attr.location,
-                    attr.fmt.size,
-                    attr.fmt.gl_type,
-                    attr.fmt.normalized,
-                    vb_desc.array_stride as i32,
-                    ptr_off,
-                );
+            let spec = CachedVertexAttrib {
+                buf_id,
+                size: attr.fmt.size,
+                gl_type: attr.fmt.gl_type,
+                normalized: attr.fmt.normalized,
+                integer: attr.fmt.integer,
+                stride,
+                offset: ptr_off,
+            };
+            if cache.need_vao_vertex_attrib(vao_slot, attr.location, spec) {
+                if cache.need_array_buffer(buf_id) {
+                    gl.bind_buffer(Gl::ARRAY_BUFFER, Some(raw_vb));
+                }
+                if attr.fmt.integer {
+                    gl.vertex_attrib_i_pointer_with_i32(
+                        attr.location,
+                        attr.fmt.size,
+                        attr.fmt.gl_type,
+                        stride,
+                        ptr_off,
+                    );
+                } else {
+                    gl.vertex_attrib_pointer_with_i32(
+                        attr.location,
+                        attr.fmt.size,
+                        attr.fmt.gl_type,
+                        attr.fmt.normalized,
+                        stride,
+                        ptr_off,
+                    );
+                }
             }
-            gl.vertex_attrib_divisor(attr.location, divisor);
-            enabled_mask |= 1u32 << attr.location;
+            if cache.need_vao_vertex_attrib_divisor(vao_slot, attr.location, divisor) {
+                gl.vertex_attrib_divisor(attr.location, divisor);
+            }
         }
     }
-    ctx.active_attrib_mask.set(enabled_mask);
     true
 }

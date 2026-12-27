@@ -95,10 +95,18 @@ impl GlSurfaceTexture {
             return;
         }
 
-        gl.disable(Gl::SCISSOR_TEST);
-        gl.color_mask(true, true, true, true);
+        {
+            let mut cache = self.ctx.state_cache.borrow_mut();
+            if cache.need_scissor_enabled(false) {
+                gl.disable(Gl::SCISSOR_TEST);
+            }
+            if cache.need_color_mask(0xF) {
+                gl.color_mask(true, true, true, true);
+            }
+        }
 
-        if self.format.is_srgb() {
+        let used_srgb = self.format.is_srgb();
+        if used_srgb {
             if let Some((prog, opaque_loc)) = self.ctx.ensure_srgb_present_program() {
                 gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
                 gl.viewport(0, 0, w, h);
@@ -146,6 +154,7 @@ impl GlSurfaceTexture {
             }
             gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
         }
+        self.ctx.state_cache.borrow_mut().note_after_present(used_srgb);
 
         let rem = self.ctx.present_checks_remaining.get();
         if rem > 0 {
@@ -180,6 +189,7 @@ fn create_webgl2_context_options() -> js_sys::Object {
     let _ = js_sys::Reflect::set(&opts, &"stencil".into(), &JsValue::TRUE);
     let _ = js_sys::Reflect::set(&opts, &"premultipliedAlpha".into(), &JsValue::TRUE);
     let _ = js_sys::Reflect::set(&opts, &"preserveDrawingBuffer".into(), &JsValue::FALSE);
+    let _ = js_sys::Reflect::set(&opts, &"powerPreference".into(), &"high-performance".into());
     opts
 }
 
@@ -349,6 +359,7 @@ impl<'window> GlSurface<'window> {
         gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAX_LEVEL, 0);
         gl.tex_storage_2d(Gl::TEXTURE_2D, 1, internal, w as i32, h as i32);
         gl.bind_texture(Gl::TEXTURE_2D, None);
+        device.ctx.state_cache.borrow_mut().note_external_texture_unbound(Gl::TEXTURE_2D);
 
         gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fbo));
         gl.framebuffer_texture_2d(
