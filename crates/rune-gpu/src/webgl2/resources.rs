@@ -469,9 +469,12 @@ pub(crate) enum GlTextureBacking {
     Renderbuffer {
         raw: WebGlRenderbuffer,
     },
+    /// Context lost, unsupported format, or GL handle creation returned `null`.
+    Invalid,
 }
 
 pub(crate) struct GlTextureInner {
+    pub(crate) id: u64,
     pub(crate) ctx: Rc<GlContext>,
     pub(crate) backing: GlTextureBacking,
     pub(crate) size: Extent3d,
@@ -485,13 +488,14 @@ pub(crate) struct GlTextureInner {
 }
 
 impl GlTextureInner {
-    pub(crate) fn id_ptr(&self) -> usize {
-        self as *const Self as usize
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn gl_target(&self) -> u32 {
         match self.backing {
-            GlTextureBacking::Texture2D { .. } => Gl::TEXTURE_2D,
+            GlTextureBacking::Texture2D { .. } | GlTextureBacking::Invalid => Gl::TEXTURE_2D,
             GlTextureBacking::Texture2DArray { .. } => Gl::TEXTURE_2D_ARRAY,
             GlTextureBacking::Renderbuffer { .. } => Gl::RENDERBUFFER,
         }
@@ -502,16 +506,16 @@ impl GlTextureInner {
             GlTextureBacking::Texture2D { raw, .. } | GlTextureBacking::Texture2DArray { raw } => {
                 Some(raw)
             }
-            GlTextureBacking::Renderbuffer { .. } => None,
+            GlTextureBacking::Renderbuffer { .. } | GlTextureBacking::Invalid => None,
         }
     }
 
     fn evict_fbo_cache(&self) {
-        let ptr = self.id_ptr();
+        let id = self.id;
         let mut cache = self.ctx.fbo_cache.borrow_mut();
         cache.retain(|k, fbo| {
-            let uses = k.colors.iter().any(|&(p, _, _)| p == ptr)
-                || k.depth_stencil.is_some_and(|(p, _, _)| p == ptr);
+            let uses = k.colors.iter().any(|&(tid, _, _)| tid == id)
+                || k.depth_stencil.is_some_and(|(tid, _, _)| tid == id);
             if uses {
                 self.ctx.gl.delete_framebuffer(Some(fbo));
                 false
@@ -531,7 +535,7 @@ impl GlTextureInner {
             | GlTextureBacking::Texture2DArray { raw } => {
                 self.ctx.gl.delete_texture(Some(raw));
             }
-            GlTextureBacking::Texture2D { owned: false, .. } => {}
+            GlTextureBacking::Texture2D { owned: false, .. } | GlTextureBacking::Invalid => {}
             GlTextureBacking::Renderbuffer { raw } => {
                 self.ctx.gl.delete_renderbuffer(Some(raw));
             }
@@ -584,8 +588,10 @@ impl GlTexture {
         format: TextureFormat,
         usage: TextureUsages,
     ) -> Self {
+        let id = ctx.alloc_texture_id();
         Self {
             inner: Rc::new(GlTextureInner {
+                id,
                 ctx,
                 backing: GlTextureBacking::Texture2D {
                     raw,
@@ -931,6 +937,9 @@ impl GlQueue {
     }
 
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + 'static) {
+        // Sanity-check GL errors at work-done / handover barriers so broken drivers cleanly
+        // increment `error_gen` and trigger CPU fallback instead of flipping onto a blank frame.
+        self.inner.ctx.check_gl_errors("on_submitted_work_done");
         let sync = self
             .inner
             .ctx
@@ -1199,63 +1208,117 @@ impl GlDevice {
         &self,
         desc: &TextureDescriptor<Label<'_>, &[TextureFormat]>,
     ) -> GlTexture {
-        let gl = &self.ctx.gl;
-        let fmt = texture_format_to_gl(desc.format).unwrap_or_else(|| {
-            self.ctx
-                .error_hub
-                .report_validation(format!("unsupported WebGL2 texture format {:?}", desc.format));
-            texture_format_to_gl(TextureFormat::Rgba8Unorm).unwrap()
-        });
+        let id = self.ctx.alloc_texture_id();
         let w = desc.size.width.max(1);
         let h = desc.size.height.max(1);
         let layers = desc.size.depth_or_array_layers.max(1);
         let mips = desc.mip_level_count.max(1);
 
-        let backing = if fmt.is_depth_stencil && !desc.usage.contains(TextureUsages::TEXTURE_BINDING) {
-            let rb = gl.create_renderbuffer().expect("WebGL2 createRenderbuffer");
-            gl.bind_renderbuffer(Gl::RENDERBUFFER, Some(&rb));
-            gl.renderbuffer_storage(Gl::RENDERBUFFER, fmt.internal, w as i32, h as i32);
-            gl.bind_renderbuffer(Gl::RENDERBUFFER, None);
-            GlTextureBacking::Renderbuffer { raw: rb }
-        } else if layers > 1 {
-            let tex = gl.create_texture().expect("WebGL2 createTexture");
-            gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&tex));
-            gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_MIN_FILTER, Gl::NEAREST as i32);
-            gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_MAG_FILTER, Gl::NEAREST as i32);
-            gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
-            gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
-            gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_BASE_LEVEL, 0);
-            gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_MAX_LEVEL, (mips - 1) as i32);
-            gl.tex_storage_3d(
-                Gl::TEXTURE_2D_ARRAY,
-                mips as i32,
-                fmt.internal,
-                w as i32,
-                h as i32,
-                layers as i32,
-            );
-            gl.bind_texture(Gl::TEXTURE_2D_ARRAY, None);
-            GlTextureBacking::Texture2DArray { raw: tex }
-        } else {
-            let tex = gl.create_texture().expect("WebGL2 createTexture");
-            gl.bind_texture(Gl::TEXTURE_2D, Some(&tex));
-            gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::NEAREST as i32);
-            gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::NEAREST as i32);
-            gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
-            gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
-            gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_BASE_LEVEL, 0);
-            gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAX_LEVEL, (mips - 1) as i32);
-            gl.tex_storage_2d(Gl::TEXTURE_2D, mips as i32, fmt.internal, w as i32, h as i32);
-            gl.bind_texture(Gl::TEXTURE_2D, None);
-            GlTextureBacking::Texture2D {
-                raw: tex,
-                owned: true,
-                swapchain_fbo: None,
+        let is_float_color = matches!(
+            desc.format,
+            TextureFormat::R16Float
+                | TextureFormat::Rg16Float
+                | TextureFormat::Rgba16Float
+                | TextureFormat::R32Float
+                | TextureFormat::Rg32Float
+                | TextureFormat::Rgba32Float
+        );
+
+        let backing = if self.is_lost() {
+            GlTextureBacking::Invalid
+        } else if desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+            && is_float_color
+            && !self.ctx.has_color_buffer_float
+        {
+            self.ctx.error_hub.report_validation(format!(
+                "WebGL2 float render target {:?} requires EXT_color_buffer_float",
+                desc.format
+            ));
+            GlTextureBacking::Invalid
+        } else if let Some(fmt) = texture_format_to_gl(desc.format) {
+            let gl = &self.ctx.gl;
+            if fmt.is_depth_stencil && !desc.usage.contains(TextureUsages::TEXTURE_BINDING) {
+                match gl.create_renderbuffer() {
+                    Some(rb) => {
+                        gl.bind_renderbuffer(Gl::RENDERBUFFER, Some(&rb));
+                        gl.renderbuffer_storage(Gl::RENDERBUFFER, fmt.internal, w as i32, h as i32);
+                        gl.bind_renderbuffer(Gl::RENDERBUFFER, None);
+                        GlTextureBacking::Renderbuffer { raw: rb }
+                    }
+                    None => {
+                        self.ctx.error_hub.report_internal(format!(
+                            "WebGL2 createRenderbuffer returned null for {:?} ({w}x{h})",
+                            desc.format
+                        ));
+                        GlTextureBacking::Invalid
+                    }
+                }
+            } else if layers > 1 {
+                match gl.create_texture() {
+                    Some(tex) => {
+                        gl.bind_texture(Gl::TEXTURE_2D_ARRAY, Some(&tex));
+                        gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_MIN_FILTER, Gl::NEAREST as i32);
+                        gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_MAG_FILTER, Gl::NEAREST as i32);
+                        gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
+                        gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
+                        gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_BASE_LEVEL, 0);
+                        gl.tex_parameteri(Gl::TEXTURE_2D_ARRAY, Gl::TEXTURE_MAX_LEVEL, (mips - 1) as i32);
+                        gl.tex_storage_3d(
+                            Gl::TEXTURE_2D_ARRAY,
+                            mips as i32,
+                            fmt.internal,
+                            w as i32,
+                            h as i32,
+                            layers as i32,
+                        );
+                        gl.bind_texture(Gl::TEXTURE_2D_ARRAY, None);
+                        GlTextureBacking::Texture2DArray { raw: tex }
+                    }
+                    None => {
+                        self.ctx.error_hub.report_internal(format!(
+                            "WebGL2 createTexture returned null for {:?} ({w}x{h}x{layers})",
+                            desc.format
+                        ));
+                        GlTextureBacking::Invalid
+                    }
+                }
+            } else {
+                match gl.create_texture() {
+                    Some(tex) => {
+                        gl.bind_texture(Gl::TEXTURE_2D, Some(&tex));
+                        gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::NEAREST as i32);
+                        gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::NEAREST as i32);
+                        gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
+                        gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
+                        gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_BASE_LEVEL, 0);
+                        gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAX_LEVEL, (mips - 1) as i32);
+                        gl.tex_storage_2d(Gl::TEXTURE_2D, mips as i32, fmt.internal, w as i32, h as i32);
+                        gl.bind_texture(Gl::TEXTURE_2D, None);
+                        GlTextureBacking::Texture2D {
+                            raw: tex,
+                            owned: true,
+                            swapchain_fbo: None,
+                        }
+                    }
+                    None => {
+                        self.ctx.error_hub.report_internal(format!(
+                            "WebGL2 createTexture returned null for {:?} ({w}x{h})",
+                            desc.format
+                        ));
+                        GlTextureBacking::Invalid
+                    }
+                }
             }
+        } else {
+            self.ctx
+                .error_hub
+                .report_validation(format!("unsupported WebGL2 texture format {:?}", desc.format));
+            GlTextureBacking::Invalid
         };
 
         GlTexture {
             inner: Rc::new(GlTextureInner {
+                id,
                 ctx: Rc::clone(&self.ctx),
                 backing,
                 size: desc.size,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use wasm_bindgen::JsValue;
 use web_sys::{
     WebGl2RenderingContext as Gl, WebGlFramebuffer, WebGlProgram, WebGlShader, WebGlSync,
-    WebGlVertexArrayObject,
+    WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
 use crate::error_hub::{ErrorHub, ErrorScopeGuard as HubErrorScopeGuard};
@@ -48,11 +48,11 @@ pub(crate) struct PendingFence {
     pub(crate) callbacks: Vec<Box<dyn FnOnce() + 'static>>,
 }
 
-/// Key for cached offscreen framebuffers (attachment texture/renderbuffer pointer + mip + layer).
+/// Key for cached offscreen framebuffers (monotonic texture/renderbuffer ID + mip + layer).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FboKey {
-    pub(crate) colors: Vec<(usize, u32, u32)>,
-    pub(crate) depth_stencil: Option<(usize, u32, u32)>,
+    pub(crate) colors: Vec<(u64, u32, u32)>,
+    pub(crate) depth_stencil: Option<(u64, u32, u32)>,
 }
 
 /// Shared WebGL2 context state owned by `GlDevice`, `GlQueue`, and resources.
@@ -64,8 +64,10 @@ pub(crate) struct GlContext {
     pub(crate) info: AdapterInfo,
     pub(crate) error_hub: Arc<ErrorHub>,
     pub(crate) lost: Cell<bool>,
+    resources_destroyed: Cell<bool>,
+    next_texture_id: Cell<u64>,
+    pub(crate) present_checks_remaining: Cell<u8>,
     pub(crate) has_parallel_compile: bool,
-    #[allow(dead_code)]
     pub(crate) has_color_buffer_float: bool,
     pub(crate) defer_links: Cell<bool>,
     pub(crate) pending_links: RefCell<Vec<PendingLink>>,
@@ -76,6 +78,7 @@ pub(crate) struct GlContext {
     pub(crate) temp_read_fbo: Option<WebGlFramebuffer>,
     pub(crate) temp_draw_fbo: Option<WebGlFramebuffer>,
     pub(crate) srgb_present_program: RefCell<Option<WebGlProgram>>,
+    pub(crate) srgb_present_opaque_loc: RefCell<Option<WebGlUniformLocation>>,
     pub(crate) fbo_cache: RefCell<HashMap<FboKey, WebGlFramebuffer>>,
     pub(crate) active_attrib_mask: Cell<u32>,
     pub(crate) active_tex_units: Cell<u32>,
@@ -112,6 +115,9 @@ impl GlContext {
             info,
             error_hub: ErrorHub::new(),
             lost: Cell::new(false),
+            resources_destroyed: Cell::new(false),
+            next_texture_id: Cell::new(1),
+            present_checks_remaining: Cell::new(2),
             has_parallel_compile,
             has_color_buffer_float,
             defer_links: Cell::new(false),
@@ -123,14 +129,50 @@ impl GlContext {
             temp_read_fbo,
             temp_draw_fbo,
             srgb_present_program: RefCell::new(None),
+            srgb_present_opaque_loc: RefCell::new(None),
             fbo_cache: RefCell::new(HashMap::new()),
             active_attrib_mask: Cell::new(0),
             active_tex_units: Cell::new(0),
         })
     }
 
+    pub(crate) fn alloc_texture_id(&self) -> u64 {
+        let id = self.next_texture_id.get();
+        self.next_texture_id.set(id.wrapping_add(1).max(1));
+        id
+    }
+
     pub(crate) fn is_lost(&self) -> bool {
         self.lost.get() || self.gl.is_context_lost()
+    }
+
+    /// Drains any pending WebGL2 error codes and reports them through [`ErrorHub`].
+    /// Used at handover / work-done barriers so broken drivers fail handover cleanly instead of
+    /// flipping onto a blank canvas, with zero per-frame cost once handover completes.
+    pub(crate) fn check_gl_errors(&self, stage: &str) {
+        if self.is_lost() {
+            return;
+        }
+        for _ in 0..8 {
+            let err = self.gl.get_error();
+            if err == Gl::NO_ERROR || err == Gl::CONTEXT_LOST_WEBGL {
+                break;
+            }
+            let name = match err {
+                Gl::INVALID_ENUM => "INVALID_ENUM",
+                Gl::INVALID_VALUE => "INVALID_VALUE",
+                Gl::INVALID_OPERATION => "INVALID_OPERATION",
+                Gl::INVALID_FRAMEBUFFER_OPERATION => "INVALID_FRAMEBUFFER_OPERATION",
+                Gl::OUT_OF_MEMORY => "OUT_OF_MEMORY",
+                _ => "UNKNOWN",
+            };
+            let msg = format!("WebGL2 GL error {name} (0x{err:x}) during {stage}");
+            if err == Gl::OUT_OF_MEMORY {
+                self.error_hub.report_oom(msg);
+            } else {
+                self.error_hub.report_internal(msg);
+            }
+        }
     }
 
     pub(crate) fn drain_fences_and_maps(&self) {
@@ -214,9 +256,43 @@ impl GlContext {
         (pending_count, first_error, self.is_lost())
     }
 
-    pub(crate) fn ensure_srgb_present_program(&self) -> Option<WebGlProgram> {
+    /// Synchronously finalizes a deferred link for `program` if it is still queued in
+    /// `pending_links`, reporting any link error through [`ErrorHub`].
+    pub(crate) fn force_finalize_pending_link(&self, program: &WebGlProgram) {
+        let mut pending = self.pending_links.borrow_mut();
+        let Some(pos) = pending.iter().position(|p| p.program == *program) else {
+            return;
+        };
+        let item = pending.swap_remove(pos);
+        drop(pending);
+        if self.is_lost() {
+            self.gl.delete_shader(Some(&item.vs_shader));
+            self.gl.delete_shader(Some(&item.fs_shader));
+            return;
+        }
+        match finalize_program_link(
+            &self.gl,
+            &item.program,
+            &item.vs_shader,
+            &item.fs_shader,
+            &item.label,
+            item.vs_stage,
+            item.fs_stage,
+        ) {
+            Ok(bindings) => {
+                *item.target_slot.borrow_mut() = Some(bindings);
+            }
+            Err(err) => {
+                self.error_hub.report_internal(err);
+            }
+        }
+    }
+
+    pub(crate) fn ensure_srgb_present_program(
+        &self,
+    ) -> Option<(WebGlProgram, Option<WebGlUniformLocation>)> {
         if let Some(prog) = self.srgb_present_program.borrow().as_ref() {
-            return Some(prog.clone());
+            return Some((prog.clone(), self.srgb_present_opaque_loc.borrow().clone()));
         }
         const VS: &str = "#version 300 es\n\
             void main() {\n\
@@ -225,10 +301,12 @@ impl GlContext {
             }\n";
         const FS: &str = "#version 300 es\n\
             precision highp float;\n\
+            precision highp sampler2D;\n\
             uniform sampler2D present_tex;\n\
+            uniform float force_opaque;\n\
             out vec4 frag_color;\n\
             vec3 lin_to_srgb(vec3 c) {\n\
-                vec3 cl = max(c, vec3(0.0));\n\
+                vec3 cl = clamp(c, 0.0, 1.0);\n\
                 vec3 lo = cl * 12.92;\n\
                 vec3 hi = 1.055 * pow(cl, vec3(1.0 / 2.4)) - 0.055;\n\
                 return mix(lo, hi, step(vec3(0.0031308), cl));\n\
@@ -237,24 +315,44 @@ impl GlContext {
                 ivec2 sz = textureSize(present_tex, 0);\n\
                 ivec2 tc = ivec2(int(gl_FragCoord.x), sz.y - 1 - int(gl_FragCoord.y));\n\
                 vec4 lin = texelFetch(present_tex, tc, 0);\n\
-                frag_color = vec4(lin_to_srgb(lin.rgb), lin.a);\n\
+                float a = clamp(lin.a, 0.0, 1.0);\n\
+                vec3 straight = a > 0.0 ? (lin.rgb / a) : vec3(0.0);\n\
+                vec3 srgb_premul = lin_to_srgb(straight) * a;\n\
+                frag_color = vec4(srgb_premul, mix(a, 1.0, force_opaque));\n\
             }\n";
-        let prog = compile_simple_program(&self.gl, VS, FS).ok()?;
+        let prog = match compile_simple_program(&self.gl, VS, FS) {
+            Ok(p) => p,
+            Err(err) => {
+                self.error_hub
+                    .report_internal(format!("WebGL2 srgb_present shader failed: {err}"));
+                return None;
+            }
+        };
         if let Some(loc) = self.gl.get_uniform_location(&prog, "present_tex") {
             self.gl.use_program(Some(&prog));
             self.gl.uniform1i(Some(&loc), 0);
             self.gl.use_program(None);
         }
+        let opaque_loc = self.gl.get_uniform_location(&prog, "force_opaque");
         *self.srgb_present_program.borrow_mut() = Some(prog.clone());
-        Some(prog)
+        *self.srgb_present_opaque_loc.borrow_mut() = opaque_loc.clone();
+        Some((prog, opaque_loc))
     }
 
     pub(crate) fn destroy_resources(&self) {
+        if self.resources_destroyed.replace(true) {
+            return;
+        }
         self.lost.set(true);
         self.drain_fences_and_maps();
+        for p in core::mem::take(&mut *self.pending_links.borrow_mut()) {
+            self.gl.delete_shader(Some(&p.vs_shader));
+            self.gl.delete_shader(Some(&p.fs_shader));
+        }
         for (_, fbo) in self.fbo_cache.borrow_mut().drain() {
             self.gl.delete_framebuffer(Some(&fbo));
         }
+        *self.srgb_present_opaque_loc.borrow_mut() = None;
         if let Some(prog) = self.srgb_present_program.borrow_mut().take() {
             self.gl.delete_program(Some(&prog));
         }
@@ -270,6 +368,12 @@ impl GlContext {
         if let Some(vao) = &self.empty_vao {
             self.gl.delete_vertex_array(Some(vao));
         }
+    }
+}
+
+impl Drop for GlContext {
+    fn drop(&mut self) {
+        self.destroy_resources();
     }
 }
 
@@ -410,16 +514,9 @@ pub(crate) fn probe_gl_adapter(gl: &Gl) -> (AdapterInfo, Limits, Features, bool,
         .is_some();
     let _ = gl.get_extension("OES_texture_float_linear");
 
-    // Deliberately omit DUAL_SOURCE_BLENDING so Rune uses grayscale glyph pipelines on WebGL2.
-    let mut features = Features::empty();
-    if gl.get_extension("WEBGL_compressed_texture_s3tc").ok().flatten().is_some()
-        && gl.get_extension("WEBGL_compressed_texture_s3tc_srgb").ok().flatten().is_some()
-    {
-        features |= Features::TEXTURE_COMPRESSION_BC;
-    }
-    if gl.get_extension("WEBGL_compressed_texture_astc").ok().flatten().is_some() {
-        features |= Features::TEXTURE_COMPRESSION_ASTC;
-    }
+    // Deliberately omit DUAL_SOURCE_BLENDING (grayscale glyph pipelines on WebGL2) and
+    // BC/ASTC compressed formats (not implemented in `texture_format_to_gl`).
+    let features = Features::empty();
 
     (info, limits, features, has_parallel_compile, has_color_buffer_float)
 }

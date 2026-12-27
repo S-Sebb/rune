@@ -48,6 +48,7 @@ struct GlSwapchain {
     height: u32,
     format: TextureFormat,
     usage: TextureUsages,
+    alpha_mode: CompositeAlphaMode,
     texture: WebGlTexture,
     fbo: WebGlFramebuffer,
 }
@@ -70,6 +71,7 @@ pub struct GlSurfaceTexture {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) format: TextureFormat,
+    pub(crate) alpha_mode: CompositeAlphaMode,
 }
 
 impl PartialEq for GlSurfaceTexture {
@@ -97,7 +99,7 @@ impl GlSurfaceTexture {
         gl.color_mask(true, true, true, true);
 
         if self.format.is_srgb() {
-            if let Some(prog) = self.ctx.ensure_srgb_present_program() {
+            if let Some((prog, opaque_loc)) = self.ctx.ensure_srgb_present_program() {
                 gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
                 gl.viewport(0, 0, w, h);
                 gl.disable(Gl::DEPTH_TEST);
@@ -109,6 +111,10 @@ impl GlSurfaceTexture {
                 gl.bind_texture(Gl::TEXTURE_2D, Some(&self.swapchain_tex));
                 gl.bind_sampler(0, None);
                 gl.use_program(Some(&prog));
+                if let Some(loc) = opaque_loc.as_ref() {
+                    let opaque = if self.alpha_mode == CompositeAlphaMode::Opaque { 1.0 } else { 0.0 };
+                    gl.uniform1f(Some(loc), opaque);
+                }
                 gl.draw_arrays(Gl::TRIANGLES, 0, 3);
                 gl.bind_texture(Gl::TEXTURE_2D, None);
                 gl.use_program(None);
@@ -130,7 +136,21 @@ impl GlSurfaceTexture {
                 Gl::NEAREST,
             );
             gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, None);
+            if self.alpha_mode == CompositeAlphaMode::Opaque {
+                // Guarantee opaque canvas alpha so translucent pixels never bleed the HTML page
+                // through an opaque-configured WebGL2 surface.
+                gl.color_mask(false, false, false, true);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(Gl::COLOR_BUFFER_BIT);
+                gl.color_mask(true, true, true, true);
+            }
             gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
+        }
+
+        let rem = self.ctx.present_checks_remaining.get();
+        if rem > 0 {
+            self.ctx.present_checks_remaining.set(rem - 1);
+            self.ctx.check_gl_errors("present");
         }
     }
 }
@@ -286,12 +306,13 @@ impl<'window> GlSurface<'window> {
             return;
         }
 
-        // Reuse existing swapchain FBO when size & format are unchanged.
+        // Reuse existing swapchain FBO when size, format, usage, & alpha mode are unchanged.
         if let Some(existing) = self.swapchain.borrow().as_ref()
             && existing.width == w
             && existing.height == h
             && existing.format == config.format
             && existing.usage == config.usage
+            && existing.alpha_mode == config.alpha_mode
         {
             return;
         }
@@ -301,12 +322,16 @@ impl<'window> GlSurface<'window> {
 
         let gl = &device.ctx.gl;
         let Some(texture) = gl.create_texture() else {
-            self.last_configure_error.set(Some("WebGL2 failed to create swapchain texture".into()));
+            let msg = "WebGL2 failed to create swapchain texture".to_owned();
+            device.ctx.error_hub.report_internal(msg.clone());
+            self.last_configure_error.set(Some(msg));
             return;
         };
         let Some(fbo) = gl.create_framebuffer() else {
             gl.delete_texture(Some(&texture));
-            self.last_configure_error.set(Some("WebGL2 failed to create swapchain framebuffer".into()));
+            let msg = "WebGL2 failed to create swapchain framebuffer".to_owned();
+            device.ctx.error_hub.report_internal(msg.clone());
+            self.last_configure_error.set(Some(msg));
             return;
         };
 
@@ -333,10 +358,26 @@ impl<'window> GlSurface<'window> {
             Some(&texture),
             0,
         );
+        let status = gl.check_framebuffer_status(Gl::FRAMEBUFFER);
         gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+        if status != Gl::FRAMEBUFFER_COMPLETE {
+            gl.delete_framebuffer(Some(&fbo));
+            gl.delete_texture(Some(&texture));
+            let msg = format!(
+                "WebGL2 swapchain framebuffer incomplete (status=0x{status:x}, format={:?}, size={w}x{h})",
+                config.format
+            );
+            device.ctx.error_hub.report_internal(msg.clone());
+            self.last_configure_error.set(Some(msg));
+            return;
+        }
 
-        if config.format.is_srgb() {
-            let _ = device.ctx.ensure_srgb_present_program();
+        if config.format.is_srgb() && device.ctx.ensure_srgb_present_program().is_none() {
+            gl.delete_framebuffer(Some(&fbo));
+            gl.delete_texture(Some(&texture));
+            self.last_configure_error
+                .set(Some("WebGL2 srgb_present shader compilation failed".into()));
+            return;
         }
 
         *self.swapchain.borrow_mut() = Some(Rc::new(GlSwapchain {
@@ -345,6 +386,7 @@ impl<'window> GlSurface<'window> {
             height: h,
             format: config.format,
             usage: config.usage,
+            alpha_mode: config.alpha_mode,
             texture,
             fbo,
         }));
@@ -399,6 +441,7 @@ impl<'window> GlSurface<'window> {
             width: sc.width,
             height: sc.height,
             format: sc.format,
+            alpha_mode: sc.alpha_mode,
         })
     }
 }

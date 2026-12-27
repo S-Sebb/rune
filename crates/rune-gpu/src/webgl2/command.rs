@@ -545,6 +545,7 @@ fn attach_view_to_fbo(gl: &Gl, attachment: u32, view: &GlTextureView) {
         GlTextureBacking::Renderbuffer { raw } => {
             gl.framebuffer_renderbuffer(Gl::FRAMEBUFFER, attachment, Gl::RENDERBUFFER, Some(raw));
         }
+        GlTextureBacking::Invalid => {}
     }
 }
 
@@ -559,6 +560,7 @@ fn attach_tex_level(gl: &Gl, target: u32, attachment: u32, tex: &GlTexture, mip:
         GlTextureBacking::Renderbuffer { raw } => {
             gl.framebuffer_renderbuffer(target, attachment, Gl::RENDERBUFFER, Some(raw));
         }
+        GlTextureBacking::Invalid => {}
     }
 }
 
@@ -567,6 +569,26 @@ fn acquire_render_fbo(
     colors: &[Option<GlColorAttachment>],
     depth_stencil: Option<&GlDepthStencilAttachment>,
 ) -> Option<WebGlFramebuffer> {
+    // Reject invalid attachment handles before creating or binding an FBO.
+    for att in colors.iter().flatten() {
+        if matches!(att.view.texture.inner.backing, GlTextureBacking::Invalid) {
+            ctx.error_hub.report_internal(format!(
+                "WebGL2 render pass color attachment has invalid backing (format={:?})",
+                att.view.format()
+            ));
+            return None;
+        }
+    }
+    if let Some(ds) = depth_stencil
+        && matches!(ds.view.texture.inner.backing, GlTextureBacking::Invalid)
+    {
+        ctx.error_hub.report_internal(format!(
+            "WebGL2 render pass depth/stencil attachment has invalid backing (format={:?})",
+            ds.view.format()
+        ));
+        return None;
+    }
+
     // Fast path: single color attachment that IS the swapchain texture with no depth/stencil.
     if colors.len() == 1
         && depth_stencil.is_none()
@@ -584,7 +606,7 @@ fn acquire_render_fbo(
             .map(|c| {
                 c.as_ref().map_or((0, 0, 0), |a| {
                     (
-                        a.view.texture.inner.id_ptr(),
+                        a.view.texture.inner.id(),
                         a.view.base_mip_level,
                         a.view.base_array_layer,
                     )
@@ -593,7 +615,7 @@ fn acquire_render_fbo(
             .collect(),
         depth_stencil: depth_stencil.map(|ds| {
             (
-                ds.view.texture.inner.id_ptr(),
+                ds.view.texture.inner.id(),
                 ds.view.base_mip_level,
                 ds.view.base_array_layer,
             )
@@ -603,7 +625,11 @@ fn acquire_render_fbo(
         return Some(cached.clone());
     }
     let gl = &ctx.gl;
-    let fbo = gl.create_framebuffer()?;
+    let Some(fbo) = gl.create_framebuffer() else {
+        ctx.error_hub
+            .report_internal("WebGL2 createFramebuffer returned null for offscreen render pass");
+        return None;
+    };
     gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fbo));
     for (i, att) in colors.iter().enumerate() {
         if let Some(a) = att {
@@ -619,7 +645,15 @@ fn acquire_render_fbo(
         };
         attach_view_to_fbo(gl, att_point, &ds.view);
     }
+    let status = gl.check_framebuffer_status(Gl::FRAMEBUFFER);
     gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+    if status != Gl::FRAMEBUFFER_COMPLETE {
+        gl.delete_framebuffer(Some(&fbo));
+        ctx.error_hub.report_internal(format!(
+            "WebGL2 offscreen framebuffer incomplete (status=0x{status:x})"
+        ));
+        return None;
+    }
     ctx.fbo_cache.borrow_mut().insert(key, fbo.clone());
     Some(fbo)
 }
@@ -1076,9 +1110,15 @@ fn prepare_draw(
     };
     let gl = &ctx.gl;
 
-    // Ensure deferred link (if any) has been finalized before binding.
+    // Ensure deferred link (if any) has been finalized before binding, reporting any link errors.
     if pipe.inner.linked.borrow().is_none() {
-        let _ = ctx.poll_deferred_links();
+        let (_, link_err, _) = ctx.poll_deferred_links();
+        if let Some(err) = link_err {
+            ctx.error_hub.report_internal(err);
+        }
+    }
+    if pipe.inner.linked.borrow().is_none() {
+        ctx.force_finalize_pending_link(prog);
     }
     let linked_guard = pipe.inner.linked.borrow();
     let Some(linked) = linked_guard.as_ref() else {
