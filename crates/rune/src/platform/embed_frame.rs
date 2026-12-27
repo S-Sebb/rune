@@ -3,6 +3,8 @@
 //! off-Apple too.
 
 mod inner;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod subtree;
 #[allow(unused_imports)]
 pub(crate) use self::inner::*;
 

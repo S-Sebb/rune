@@ -574,6 +574,7 @@ impl TypedPage {
             t.clear_pending();
         }
         if let Some(core) = self.state.core_mut() {
+            crate::platform::embed_frame::subtree::fail(core, &mut self.subtree_readbacks, "GPU surface released");
             core.invalidate_text_atlas();
             core.images.invalidate();
             core.set_gpu_adapter_info(None);
@@ -608,6 +609,7 @@ impl TypedPage {
                 self.state.release_compositor_gpu();
                 self.renderer = None;
                 if let Some(core) = self.state.core_mut() {
+                    crate::platform::embed_frame::subtree::fail(core, &mut self.subtree_readbacks, "GPU device lost");
                     core.invalidate_text_atlas();
                     core.images.invalidate();
                     core.set_gpu_adapter_info(None);
@@ -644,8 +646,10 @@ impl TypedPage {
             }
         }
         if let Some(core) = self.state.core_mut() {
+            core.set_subtree_capture_hosted(true);
             _ = self.clipboard.receive_core(core);
             _ = self.frame_capture.receive_core(core);
+            _ = crate::platform::embed_frame::subtree::poll(core, &mut self.subtree_readbacks, Some(surface.gpu()));
         }
         let renderer = self.renderer.as_mut().expect("renderer initialized above");
         let damage = &mut self.damage;
@@ -663,6 +667,8 @@ impl TypedPage {
             }
         });
         if let Some(core) = self.state.core_mut() {
+            if core.has_pending_subtree_captures() { surface.flush_present_for_capture(); }
+            crate::platform::embed_frame::subtree::after_frame(core, &mut self.subtree_readbacks, surface.gpu_arc(), renderer, wake, true, &mut outcome.animating);
             surface.apply_prewarm_shaders(renderer, core, Some(&mut self.prewarm_shaders));
             if renderer.prewarm_shaders() != self.prewarm_shaders.as_slice() {
                 self.prewarm_shaders = renderer.prewarm_shaders().to_vec();
@@ -691,6 +697,7 @@ impl TypedPage {
             return Ok(EmbedFrame::default());
         }
         if let Some(core) = self.state.core_mut() {
+            core.set_subtree_capture_hosted(false); if !self.subtree_readbacks.is_empty() { _ = core.resolve_subtree_captures(self.subtree_readbacks.fail_all("GPU surface unavailable")); }
             _ = self.clipboard.receive_core(core);
             _ = self.frame_capture.receive_core(core);
         }
@@ -723,8 +730,10 @@ impl TypedPage {
     }
 
     pub(in super::super) fn cancel_frame_captures_inner(&mut self, error: crate::CaptureError) {
+        #[cfg(target_os = "android")] let subtree_readbacks = &mut self.subtree_readbacks;
         self.state.with_driver(&mut |core, app| {
             core.cancel_frame_captures(app, error.clone());
+            #[cfg(target_os = "android")] crate::platform::embed_frame::subtree::fail(core, subtree_readbacks, "window closed");
         });
     }
 
