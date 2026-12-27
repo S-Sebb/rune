@@ -359,13 +359,23 @@ impl GlContext {
         }
     }
 
+    /// Drops all unfinished deferred links, deleting their VS/FS shader handles and removing
+    /// their unlinked `WebGlProgram` entries from `program_cache` so `GlCachedProgram::drop`
+    /// frees the GL program handle immediately.
+    pub(crate) fn cancel_pending_links(&self) {
+        let dropped = core::mem::take(&mut *self.pending_links.borrow_mut());
+        for p in dropped {
+            self.gl.delete_shader(Some(&p.vs_shader));
+            self.gl.delete_shader(Some(&p.fs_shader));
+            self.program_cache
+                .borrow_mut()
+                .remove_if(&p.key, |cached| cached.program == p.program);
+        }
+    }
+
     pub(crate) fn poll_deferred_links(&self) -> (usize, Option<String>, bool) {
         if self.is_lost() {
-            let dropped = core::mem::take(&mut *self.pending_links.borrow_mut());
-            for p in dropped {
-                self.gl.delete_shader(Some(&p.vs_shader));
-                self.gl.delete_shader(Some(&p.fs_shader));
-            }
+            self.cancel_pending_links();
             return (0, None, true);
         }
         let mut remaining = Vec::new();
@@ -881,6 +891,7 @@ impl GlDevice {
     #[must_use] pub fn parallel_compile_supported(&self) -> bool { self.ctx.has_parallel_compile }
     pub fn set_defer_links(&self, defer: bool) { self.ctx.defer_links.set(defer); }
     #[must_use] pub fn pending_links(&self) -> usize { self.ctx.pending_links.borrow().len() }
+    pub fn cancel_pending_links(&self) { self.ctx.cancel_pending_links(); }
     #[must_use] pub fn poll_links(&self) -> (usize, Option<String>, bool) { self.ctx.poll_deferred_links() }
 
     /// Prepares a single built-in GLSL ES 3.00 shader program for staggered per-turn compilation

@@ -189,7 +189,9 @@ pub(super) async fn warm(
     let replay_guard = HookGuard { diverted: &diverted, active: true };
     let populated = Renderer::try_new(device, format).map(|mut renderer| {
         if replay_compact {
-            renderer.core.prewarm_compact_glyph_pipeline(device);
+            if !renderer.core.prewarm_compact_glyph_pipeline(device) {
+                renderer.core.mark_compact_glyphs_failed();
+            }
         } else if compact_attempted {
             renderer.core.mark_compact_glyphs_failed();
         }
@@ -424,6 +426,11 @@ fn set_defer_links(device: &rune_gpu::Device, defer: bool) {
 #[cfg(feature = "webgl")]
 fn pending_links(device: &rune_gpu::Device) -> usize {
     device.webgl2_pending_links()
+}
+
+#[cfg(feature = "webgl")]
+fn cancel_pending_links(device: &rune_gpu::Device) {
+    device.webgl2_cancel_pending_links();
 }
 
 #[cfg(feature = "webgl")]
@@ -788,10 +795,8 @@ async fn warm_webgl2_staggered(
         Ok(r) => r,
         Err(reason) => return WebGlWarm::Failed(reason),
     };
-    if compact_failed {
+    if compact_failed || !renderer.core.prewarm_compact_glyph_pipeline(device) {
         renderer.core.mark_compact_glyphs_failed();
-    } else {
-        renderer.core.prewarm_compact_glyph_pipeline(device);
     }
     crate::marks::mark("web.gpu.warmed");
     WebGlWarm::Ready(renderer)
@@ -815,7 +820,16 @@ async fn prewarm_compact_glyphs_parallel(
     if quitting.load(Ordering::Acquire) {
         return Err(None);
     }
-    {
+    struct PendingLinkCancelGuard<'a>(Option<&'a rune_gpu::Device>);
+    impl Drop for PendingLinkCancelGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(d) = self.0.take() {
+                cancel_pending_links(d);
+            }
+        }
+    }
+    let mut cancel_guard = PendingLinkCancelGuard(Some(device));
+    let submitted_ok = {
         struct DeferGuard<'a>(&'a rune_gpu::Device);
         impl Drop for DeferGuard<'_> {
             fn drop(&mut self) {
@@ -825,18 +839,28 @@ async fn prewarm_compact_glyphs_parallel(
         set_defer_links(device, true);
         let _guard = DeferGuard(device);
         crate::render::without_pipeline_cache(|| {
-            renderer.core.prewarm_compact_glyph_pipeline(device);
-        });
+            renderer.core.prewarm_compact_glyph_pipeline(device)
+        })
+    };
+    if !submitted_ok {
+        cancel_guard.0 = None;
+        cancel_pending_links(device);
+        renderer.core.mark_compact_glyphs_failed();
+        return Ok(());
     }
     let deadline = Instant::now() + GL_LINK_TIMEOUT;
     let mut failed = false;
     while pending_links(device) > 0 {
         super::sleep_turn(GL_LINK_POLL_INTERVAL).await;
         if quitting.load(Ordering::Acquire) {
+            cancel_guard.0 = None;
+            cancel_pending_links(device);
             return Err(None);
         }
         let outcome = poll_links(device);
         if outcome.context_lost {
+            cancel_guard.0 = None;
+            cancel_pending_links(device);
             return Err(Some("WebGL2 context lost while compiling shaders".into()));
         }
         if outcome.error.is_some() {
@@ -847,13 +871,16 @@ async fn prewarm_compact_glyphs_parallel(
         }
         if Instant::now() >= deadline {
             failed = true;
+            cancel_pending_links(device);
             break;
         }
     }
+    cancel_guard.0 = None;
     if failed {
+        cancel_pending_links(device);
         renderer.core.mark_compact_glyphs_failed();
-    } else {
-        renderer.core.prewarm_compact_glyph_pipeline(device);
+    } else if !renderer.core.prewarm_compact_glyph_pipeline(device) {
+        renderer.core.mark_compact_glyphs_failed();
     }
     Ok(())
 }
@@ -929,6 +956,7 @@ pub(super) async fn warm_webgl2(
                         msg,
                     );
                     renderer = None;
+                    cancel_pending_links(device);
                     if quitting.load(Ordering::Acquire) {
                         next_event = Some(GlLinkEvent::Quit);
                         break;
@@ -966,16 +994,19 @@ pub(super) async fn warm_webgl2(
                 }
                 GlLinkEffect::Fail(reason) => {
                     drop(renderer);
+                    cancel_pending_links(device);
                     return WebGlWarm::Failed(reason);
                 }
                 GlLinkEffect::Abort => {
                     drop(renderer);
+                    cancel_pending_links(device);
                     return WebGlWarm::Aborted;
                 }
             }
         }
         let Some(event) = next_event else {
             drop(renderer);
+            cancel_pending_links(device);
             return WebGlWarm::Aborted;
         };
         effects = state.step(&mut seq, event);

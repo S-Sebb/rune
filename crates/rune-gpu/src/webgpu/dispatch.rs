@@ -279,6 +279,9 @@ impl Device {
     #[doc(hidden)] #[must_use] pub fn webgl2_pending_links(&self) -> usize {
         match self { Self::WebGl2(d) => d.pending_links(), Self::WebGpu(_) => 0 }
     }
+    #[doc(hidden)] pub fn webgl2_cancel_pending_links(&self) {
+        if let Self::WebGl2(d) = self { d.cancel_pending_links(); }
+    }
     #[doc(hidden)] #[must_use] pub fn webgl2_poll_links(&self) -> (usize, Option<String>, bool) {
         match self { Self::WebGl2(d) => d.poll_links(), Self::WebGpu(_) => (0, None, false) }
     }

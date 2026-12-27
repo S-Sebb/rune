@@ -99,19 +99,27 @@ impl Renderer {
     /// the `24 B` compact gray-glyph pipelines (`glyph_compact.wgsl` and
     /// `glyph_compact_unfaded.wgsl`) for this renderer's primary and layer formats so browser
     /// WebGPU/WebGL2 warm-up pre-compiles both variants before Frame 1 text runs.
+    ///
+    /// Returns `true` when compact glyphs are unavailable/disabled or every required pipeline
+    /// built cleanly, and `false` if any synchronous pipeline creation failed.
     #[doc(hidden)]
-    pub fn prewarm_compact_glyph_pipeline(&self, device: &rune_gpu::Device) {
-        if !self.compact_glyphs_allowed() || !supports_compact_glyphs(device) { return; }
+    pub fn prewarm_compact_glyph_pipeline(&self, device: &rune_gpu::Device) -> bool {
+        if !self.compact_glyphs_allowed() || !supports_compact_glyphs(device) { return true; }
         let mut base = super::pipeline::get_or_build_base(device, self.uber_key, &self.bind_layout);
-        let _ = super::pipeline::get_or_build_pipeline(device, self.uber_key, &mut base, self.format);
+        let mut ok = super::pipeline::get_or_build_pipeline(device, self.uber_key, &mut base, self.format).is_some();
         #[cfg(any(feature = "uber-shaders", test))]
-        let _ = super::pipeline::get_or_build_unfaded_pipeline(device, self.uber_key, &mut base, self.format);
+        {
+            ok &= super::pipeline::get_or_build_unfaded_pipeline(device, self.uber_key, &mut base, self.format).is_some();
+        }
         let layer_fmt = self.layer_format();
         if layer_fmt != self.format {
-            let _ = super::pipeline::get_or_build_pipeline(device, self.uber_key, &mut base, layer_fmt);
+            ok &= super::pipeline::get_or_build_pipeline(device, self.uber_key, &mut base, layer_fmt).is_some();
             #[cfg(any(feature = "uber-shaders", test))]
-            let _ = super::pipeline::get_or_build_unfaded_pipeline(device, self.uber_key, &mut base, layer_fmt);
+            {
+                ok &= super::pipeline::get_or_build_unfaded_pipeline(device, self.uber_key, &mut base, layer_fmt).is_some();
+            }
         }
+        ok
     }
 
     /// Marks the compact gray-glyph stream unsupported so Frame 1 stays on the wide stream
