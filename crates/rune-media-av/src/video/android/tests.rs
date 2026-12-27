@@ -899,41 +899,43 @@ fn permanent_audio_focus_loss_pauses_control_and_play_recovers() {
         host.rate = 0.0;
         host.current_time = 12.5;
         host.audio_focus = AndroidAudioFocusState::PausedPermanent;
-        assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now, kind == Kind::Video));
-        assert_eq!(ctl.state(), PlayerState::Ready);
-        assert!(!ctl.playing());
-        assert_eq!(ctl.time, 12.5);
-        assert!(ctl.generation > gen_before);
-        assert!(host.rate_calls.is_empty());
+        let pv = kind == Kind::Video;
+        assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now, pv));
+        assert_eq!((ctl.state(), ctl.playing(), ctl.time), (PlayerState::Ready, false, 12.5));
+        assert!(ctl.generation > gen_before && host.rate_calls.is_empty());
 
         // Repeated idle turns do not double-bump generation or send spurious set_rate calls.
         let gen_paused = ctl.generation;
-        assert!(!run_android_turn(
-            &mut ctl,
-            &src,
-            &[],
-            &mut host,
-            now + Duration::from_millis(16),
-            kind == Kind::Video,
-        ));
+        assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(16), pv));
         assert_eq!(ctl.generation, gen_paused);
         assert!(host.rate_calls.is_empty());
 
         // App calling play() re-issues SetRate(1.0) so Kotlin re-requests focus and resumes.
         step(&mut ctl, Event::Play);
-        assert!(run_android_turn(
-            &mut ctl,
-            &src,
-            &[],
-            &mut host,
-            now + Duration::from_millis(32),
-            kind == Kind::Video,
-        ));
-        assert_eq!(ctl.state(), PlayerState::Playing);
-        assert!(ctl.playing());
-        assert_eq!(host.rate, 1.0);
+        assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(32), pv));
+        assert_eq!((ctl.state(), ctl.playing(), host.rate), (PlayerState::Playing, true, 1.0));
+        assert_eq!((host.rate_calls, host.audio_focus), (vec![1.0], AndroidAudioFocusState::Active));
+    }
+}
+
+#[test]
+fn explicit_play_before_processing_focus_loss_wins_for_video() {
+    for loss in [AndroidAudioFocusState::PausedPermanent, AndroidAudioFocusState::PausedTransient] {
+        let (mut ctl, mut host, src, now) = start_playing(Kind::Video);
+        host.rate = 0.0;
+        host.audio_focus = loss;
+        // App calls play() after native focus loss, before the next video pull/turn runs.
+        step(&mut ctl, Event::Play);
+        assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now, false));
+        assert_eq!((ctl.state(), ctl.playing(), host.rate), (PlayerState::Playing, true, 1.0));
         assert_eq!(host.rate_calls, vec![1.0]);
-        assert_eq!(host.audio_focus, AndroidAudioFocusState::Active);
+        assert_eq!((host.audio_focus, ctl.focus_interrupted), (AndroidAudioFocusState::Active, false));
+        // A later focus loss still pauses once the explicit play() has been consumed.
+        host.rate_calls.clear();
+        host.rate = 0.0;
+        host.audio_focus = loss;
+        assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(16), true));
+        assert_eq!((ctl.state(), ctl.playing()), (PlayerState::Ready, false));
     }
 }
 
@@ -955,13 +957,10 @@ fn transient_audio_focus_loss_auto_resumes_on_gain_and_respects_explicit_control
     host.rate = 1.0;
     host.audio_focus = AndroidAudioFocusState::Resumed;
     assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(16), false));
-    assert_eq!(ctl.state(), PlayerState::Playing);
-    assert!(ctl.playing());
-    assert!(!ctl.focus_interrupted);
+    assert_eq!((ctl.state(), ctl.playing(), ctl.focus_interrupted), (PlayerState::Playing, true, false));
     assert!(ctl.generation > gen_paused);
-    assert_eq!(host.rate, 1.5);
+    assert_eq!((host.rate, host.audio_focus), (1.5, AndroidAudioFocusState::Active));
     assert_eq!(host.rate_calls, vec![1.5]);
-    assert_eq!(host.audio_focus, AndroidAudioFocusState::Active);
 
     // 2. Explicit play() during a transient interruption recovers immediately without clobber.
     host.rate_calls.clear();
@@ -993,8 +992,6 @@ fn transient_audio_focus_loss_auto_resumes_on_gain_and_respects_explicit_control
     host.rate = 1.5;
     host.audio_focus = AndroidAudioFocusState::Resumed;
     assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(96), false));
-    assert_eq!(ctl.state(), PlayerState::Ready);
-    assert!(!ctl.playing());
-    assert_eq!(host.rate, 0.0);
+    assert_eq!((ctl.state(), ctl.playing(), host.rate), (PlayerState::Ready, false, 0.0));
     assert_eq!(host.rate_calls, vec![0.0]);
 }

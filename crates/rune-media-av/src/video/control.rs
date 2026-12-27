@@ -381,6 +381,11 @@ pub(crate) struct Control {
     /// failure, release, or parking. Always `false` off Android.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub(crate) focus_interrupted: bool,
+    /// Set by an explicit `Event::Play` until the next Android audio-focus sync consumes it, so an
+    /// earlier unconsumed native focus loss cannot overwrite a newer `play()` call before the next
+    /// frame pull. Cleared on `pause`, `step`, failure, release, parking, or end.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) play_pending_focus_sync: bool,
     /// A seek or frame step not yet carried out, by a player, a poster, a decoder or the headless
     /// clock.
     pub(super) pending: Option<Pending>,
@@ -425,6 +430,7 @@ impl Default for Control {
             preloaded: false,
             autoplay_blocked: false,
             focus_interrupted: false,
+            play_pending_focus_sync: false,
             pending: None,
             time: 0.0,
             presented: None,

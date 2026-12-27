@@ -204,6 +204,7 @@ pub fn pause_all_android_players() {
                 true
             } else {
                 ctl.focus_interrupted = false;
+                ctl.play_pending_focus_sync = false;
                 false
             }
         };

@@ -578,11 +578,32 @@ fn carry_effects(
 /// - If the app explicitly called `pause()` while transiently interrupted (`!c.focus_interrupted`),
 ///   sends `set_rate(0.0)` so the native session cancels auto-resume and abandons focus.
 fn sync_audio_focus(c: &mut Control, host: &mut impl AndroidMediaHost) {
-    if !c.stage.ready() || c.failed() || host.ended() {
+    if !c.stage.ready() {
+        if c.failed() {
+            c.play_pending_focus_sync = false;
+        }
         return;
     }
+    if c.failed() || host.ended() {
+        c.play_pending_focus_sync = false;
+        return;
+    }
+    let explicit_play = std::mem::take(&mut c.play_pending_focus_sync);
     match host.audio_focus() {
         AndroidAudioFocusState::Active => {}
+        AndroidAudioFocusState::PausedPermanent
+        | AndroidAudioFocusState::PausedTransient
+        | AndroidAudioFocusState::Resumed
+            if explicit_play && c.playing() =>
+        {
+            // A newer explicit play() arrived before this turn observed the earlier native focus
+            // change (e.g. on video before the next pull). Clear the stored rate so `Reconcile`
+            // emits `SetRate(c.rate)` and clears the native focus state.
+            if let Stage::Ready { rate, .. } = &mut c.stage {
+                *rate = 0.0;
+            }
+            c.focus_interrupted = false;
+        }
         AndroidAudioFocusState::PausedPermanent => {
             if c.playing() && c.stage.running() {
                 if !host.seeking() {
@@ -621,6 +642,7 @@ fn sync_audio_focus(c: &mut Control, host: &mut impl AndroidMediaHost) {
                     }
                     let eff = step(c, Event::Play);
                     debug_assert!(eff.is_empty());
+                    c.play_pending_focus_sync = false;
                     c.focus_interrupted = false;
                     c.generation = c.generation.wrapping_add(1);
                 } else {
