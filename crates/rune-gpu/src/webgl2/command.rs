@@ -1526,6 +1526,7 @@ fn prepare_draw(
     let vao_slot = {
         let mut vaos = ctx.masked_vaos.borrow_mut();
         if let Some((slot, (_, vao))) = vaos.iter().enumerate().find(|(_, (m, _))| *m == bound_mask) {
+            cache.touch_vao_slot(slot);
             if cache.need_vao(BoundVao::Slot(slot)) {
                 gl.bind_vertex_array(Some(vao));
             }
@@ -1541,8 +1542,14 @@ fn prepare_draw(
                 gl.enable_vertex_attrib_array(loc);
                 bits &= bits - 1;
             }
-            vaos.push((bound_mask, vao));
-            cache.register_vao_slot(bound_mask)
+            let (slot, evicted) = cache.alloc_or_evict_vao_slot(bound_mask);
+            if evicted {
+                let (_, old_vao) = core::mem::replace(&mut vaos[slot], (bound_mask, vao));
+                gl.delete_vertex_array(Some(&old_vao));
+            } else {
+                vaos.push((bound_mask, vao));
+            }
+            slot
         }
     };
 

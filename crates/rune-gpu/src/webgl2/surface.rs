@@ -105,9 +105,10 @@ impl GlSurfaceTexture {
             }
         }
 
-        let used_srgb = self.format.is_srgb();
-        if used_srgb {
+        let mut ran_srgb_draw = false;
+        if self.format.is_srgb() {
             if let Some((prog, opaque_loc)) = self.ctx.ensure_srgb_present_program() {
+                ran_srgb_draw = true;
                 gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
                 gl.viewport(0, 0, w, h);
                 gl.disable(Gl::DEPTH_TEST);
@@ -154,7 +155,7 @@ impl GlSurfaceTexture {
             }
             gl.bind_framebuffer(Gl::DRAW_FRAMEBUFFER, None);
         }
-        self.ctx.state_cache.borrow_mut().note_after_present(used_srgb);
+        self.ctx.state_cache.borrow_mut().note_after_present(ran_srgb_draw);
 
         let rem = self.ctx.present_checks_remaining.get();
         if rem > 0 {

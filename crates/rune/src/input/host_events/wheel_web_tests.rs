@@ -852,8 +852,14 @@ fn web_dom_delta_line_scales_by_browser_line_height_and_preserves_pixel_page_and
         sanitize_web_wheel_line,
     };
 
-    assert_eq!(sanitize_web_wheel_line(19.2), WEB_WHEEL_LINE_DEFAULT);
-    assert_eq!(sanitize_web_wheel_line(40.0), 40.0);
+    assert!((sanitize_web_wheel_line(20.0) - WEB_WHEEL_LINE_DEFAULT).abs() < 1e-4);
+    assert!((sanitize_web_wheel_line(19.2) - (19.2 * 34.0 / 20.0)).abs() < 1e-4);
+    // Accessibility font-size scaling below 34 px scales proportionally (28 px > 20 px > 14 px).
+    let s14 = sanitize_web_wheel_line(14.0);
+    let s20 = sanitize_web_wheel_line(20.0);
+    let s28 = sanitize_web_wheel_line(28.0);
+    assert!(s14 < s20 && s20 < s28, "expected proportional scaling: {s14} < {s20} < {s28}");
+    assert!((s28 - (28.0 * 34.0 / 20.0)).abs() < 1e-4);
     assert_eq!(sanitize_web_wheel_line(2.0), WEB_WHEEL_LINE_MIN);
     assert_eq!(sanitize_web_wheel_line(500.0), WEB_WHEEL_LINE_MAX);
     for bad in [0.0, -5.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -867,12 +873,16 @@ fn web_dom_delta_line_scales_by_browser_line_height_and_preserves_pixel_page_and
     assert_eq!(resolve_web_wheel_line(None, false, &mut cache, || { calls += 1; 19.0 }), WEB_WHEEL_LINE_DEFAULT);
     assert_eq!(resolve_web_wheel_line(Some(45.0), true, &mut cache, || { calls += 1; 19.0 }), 45.0);
     assert_eq!((calls, cache), (0, None));
-    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 19.0 }), 34.0);
-    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 48.0 }), 34.0);
-    assert_eq!((calls, cache), (1, Some(34.0)));
+    let expected_19 = 19.0 * 34.0 / 20.0;
+    let expected_28 = 28.0 * 34.0 / 20.0;
+    assert!((resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 19.0 }) - expected_19).abs() < 1e-4);
+    assert!((resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 28.0 }) - expected_19).abs() < 1e-4);
+    assert_eq!(calls, 1);
+    assert!(cache.is_some_and(|v| (v - expected_19).abs() < 1e-4));
     cache = None;
-    assert_eq!(resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 48.0 }), 48.0);
-    assert_eq!((calls, cache), (2, Some(48.0)));
+    assert!((resolve_web_wheel_line(None, true, &mut cache, || { calls += 1; 28.0 }) - expected_28).abs() < 1e-4);
+    assert_eq!(calls, 2);
+    assert!(cache.is_some_and(|v| (v - expected_28).abs() < 1e-4));
 
     // Firefox DOM_DELTA_LINE (deltaY = 3 -> LineDelta(0, -3)) scales to 3 * 34.0 = 102 px
     // (matching Chromium's 100 px DOM_DELTA_PIXEL), invariant across devicePixelRatio, and

@@ -9,6 +9,7 @@ use super::gl_const;
 pub const MAX_CACHED_UBOS: usize = 16;
 pub const MAX_CACHED_TEX_UNITS: usize = 16;
 pub const MAX_CACHED_VERTEX_ATTRIBS: usize = 16;
+pub const MAX_CACHED_VAOS: usize = 32;
 
 /// Which VAO is currently bound to the WebGL2 context.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub enum BoundVao {
 #[derive(Debug)]
 pub struct VaoState {
     pub mask: u32,
+    pub last_used: u64,
     pub ebo: Option<u64>,
     pub attribs: [Option<CachedVertexAttrib>; MAX_CACHED_VERTEX_ATTRIBS],
     pub divisors: [Option<u32>; MAX_CACHED_VERTEX_ATTRIBS],
@@ -32,9 +34,10 @@ pub struct VaoState {
 
 impl VaoState {
     #[must_use]
-    pub const fn new(mask: u32) -> Self {
+    pub const fn new(mask: u32, last_used: u64) -> Self {
         Self {
             mask,
+            last_used,
             ebo: None,
             attribs: [None; MAX_CACHED_VERTEX_ATTRIBS],
             divisors: [None; MAX_CACHED_VERTEX_ATTRIBS],
@@ -109,6 +112,7 @@ pub struct GlStateCache {
     pub array_buffer: Option<u64>,
     pub empty_vao_ebo: Option<u64>,
     pub vao_states: Vec<VaoState>,
+    pub vao_use_tick: u64,
 }
 
 impl Default for GlStateCache {
@@ -157,6 +161,7 @@ impl GlStateCache {
             array_buffer: None,
             empty_vao_ebo: None,
             vao_states: Vec::new(),
+            vao_use_tick: 0,
         }
     }
 
@@ -676,11 +681,45 @@ impl GlStateCache {
     }
 
     #[inline]
-    pub fn register_vao_slot(&mut self, mask: u32) -> usize {
-        let slot = self.vao_states.len();
-        self.vao_states.push(VaoState::new(mask));
-        self.bound_vao = BoundVao::Slot(slot);
-        slot
+    fn next_vao_tick(&mut self) -> u64 {
+        self.vao_use_tick = self.vao_use_tick.wrapping_add(1);
+        self.vao_use_tick
+    }
+
+    #[inline]
+    pub fn touch_vao_slot(&mut self, slot: usize) {
+        let tick = self.next_vao_tick();
+        if let Some(vao) = self.vao_states.get_mut(slot) {
+            vao.last_used = tick;
+        }
+    }
+
+    /// Allocates a new masked-VAO slot or evicts the least-recently-used slot (never evicting the
+    /// currently bound VAO) when at [`MAX_CACHED_VAOS`]. Returns `(slot, evicted_existing)` so the
+    /// caller knows whether to delete & replace `masked_vaos[slot]` or append to it.
+    #[inline]
+    pub fn alloc_or_evict_vao_slot(&mut self, mask: u32) -> (usize, bool) {
+        let tick = self.next_vao_tick();
+        if self.vao_states.len() < MAX_CACHED_VAOS {
+            let slot = self.vao_states.len();
+            self.vao_states.push(VaoState::new(mask, tick));
+            self.bound_vao = BoundVao::Slot(slot);
+            return (slot, false);
+        }
+        let current = match self.bound_vao {
+            BoundVao::Slot(s) => Some(s),
+            _ => None,
+        };
+        let evict_slot = self
+            .vao_states
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| Some(i) != current)
+            .min_by_key(|(_, v)| v.last_used)
+            .map_or(0, |(i, _)| i);
+        self.vao_states[evict_slot] = VaoState::new(mask, tick);
+        self.bound_vao = BoundVao::Slot(evict_slot);
+        (evict_slot, true)
     }
 
     #[inline]
@@ -775,7 +814,8 @@ mod tests {
         assert!(c.need_sampler(0, 7));
         assert!(!c.need_sampler(0, 7));
 
-        let s0 = c.register_vao_slot(0b1111);
+        let (s0, evicted0) = c.alloc_or_evict_vao_slot(0b1111);
+        assert!(!evicted0);
         assert!(!c.need_vao(BoundVao::Slot(s0)));
         let attr = CachedVertexAttrib {
             buf_id: 200,
@@ -794,7 +834,8 @@ mod tests {
         assert!(!c.need_element_buffer(300));
 
         // Switching to a second masked VAO or Empty VAO preserves slot 0's cached attributes & EBO.
-        let s1 = c.register_vao_slot(0b11);
+        let (s1, evicted1) = c.alloc_or_evict_vao_slot(0b11);
+        assert!(!evicted1);
         assert!(c.need_vao(BoundVao::Empty));
         assert!(c.need_vao(BoundVao::Slot(s0)));
         assert!(!c.need_vao_vertex_attrib(s0, 0, attr));
@@ -808,7 +849,7 @@ mod tests {
         let mut c = GlStateCache::new();
         assert!(c.need_program(10));
         assert!(c.need_ubo(1, 200, 0, 128));
-        let s0 = c.register_vao_slot(0b100);
+        let (s0, _) = c.alloc_or_evict_vao_slot(0b100);
         assert!(c.need_array_buffer(200));
         assert!(c.need_element_buffer(200));
         let attr = CachedVertexAttrib {
@@ -831,17 +872,64 @@ mod tests {
         assert!(c.need_ubo(1, 200, 0, 128));
         assert!(c.need_vao_vertex_attrib(s0, 2, attr));
 
-        // Present invalidates unit 0 / program / blend enable, but preserves unit 1 sampler & UBO.
+        // Present with srgb draw invalidates unit 0 / program / blend enable, preserving unit 1.
         c.note_after_present(true);
         assert!(c.need_program(10));
         assert!(!c.need_sampler(1, 77));
         assert!(!c.need_ubo(1, 200, 0, 128));
         assert!(c.need_sampler(0, 77));
 
+        // Present without srgb draw preserves program & unit 0 bindings (already set to 10 / 77 above).
+        c.note_after_present(false);
+        assert!(!c.need_program(10));
+        assert!(!c.need_sampler(0, 77));
+
         // Unbind takes exact bound mask and marks those units unbound.
         let (m2d, m2da, high) = c.take_bound_textures_for_unbind();
         assert_eq!((m2d, m2da, high), (1 << 1, 0, 0));
         assert_eq!(c.tex_2d[1], Some(0));
         assert_eq!(c.take_bound_textures_for_unbind(), (0, 0, 0));
+    }
+
+    #[test]
+    fn vao_cache_caps_at_max_evicts_lru_and_never_evicts_bound_slot() {
+        let mut c = GlStateCache::new();
+        for i in 0..MAX_CACHED_VAOS {
+            let (slot, evicted) = c.alloc_or_evict_vao_slot((i as u32) + 1);
+            assert_eq!(slot, i);
+            assert!(!evicted);
+        }
+        assert_eq!(c.vao_states.len(), MAX_CACHED_VAOS);
+
+        // Make slot 0 currently bound (even though it has the oldest last_used tick) -> must NOT
+        // be evicted; slot 1 (next oldest) must be evicted instead!
+        c.bound_vao = BoundVao::Slot(0);
+        let attr = CachedVertexAttrib {
+            buf_id: 99,
+            size: 4,
+            gl_type: gl_const::FLOAT,
+            normalized: false,
+            integer: false,
+            stride: 16,
+            offset: 0,
+        };
+        assert!(c.need_vao_vertex_attrib(1, 0, attr));
+
+        let (reused, evicted) = c.alloc_or_evict_vao_slot(0xDEAD);
+        assert!(evicted);
+        assert_eq!(reused, 1, "must skip currently bound slot 0 and evict LRU slot 1");
+        assert_eq!(c.vao_states.len(), MAX_CACHED_VAOS);
+        assert_eq!(c.vao_states[0].mask, 1);
+        assert_eq!(c.vao_states[1].mask, 0xDEAD);
+        assert_eq!(c.bound_vao, BoundVao::Slot(1));
+        // Evicted slot's shadow attributes must be cleanly reset.
+        assert!(c.need_vao_vertex_attrib(1, 0, attr));
+
+        // Touch slot 0 so slot 2 becomes the LRU candidate.
+        c.touch_vao_slot(0);
+        let (reused2, evicted2) = c.alloc_or_evict_vao_slot(0xBEEF);
+        assert!(evicted2);
+        assert_eq!(reused2, 2);
+        assert_eq!(c.vao_states[2].mask, 0xBEEF);
     }
 }
