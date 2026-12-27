@@ -904,6 +904,25 @@ pub fn webgl_core_warm_plan(device: &rune_gpu::Device) -> WebGlWarmPlan {
                 kind: WebGlAuxKind::CompactGlyph,
             });
         }
+        #[cfg(feature = "partial-damage")]
+        {
+            aux.push(WebGlWarmProgramSpec {
+                label: "damage blit",
+                wgsl: crate::damaged::BLIT_WGSL,
+                vs_entry: "vs",
+                fs_entry: "fs",
+                required: false,
+                kind: WebGlAuxKind::DamageBlit,
+            });
+            aux.push(WebGlWarmProgramSpec {
+                label: "backdrop blit",
+                wgsl: crate::pass::blit::BACKDROP_BLIT_WGSL,
+                vs_entry: "vs",
+                fs_entry: "fs",
+                required: false,
+                kind: WebGlAuxKind::DamageBlit,
+            });
+        }
         WebGlWarmPlan {
             primary: WebGlWarmProgramSpec {
                 label: "rect_fast",
