@@ -689,9 +689,10 @@ struct DeliverGpu {
 /// outer callers share one state machine:
 /// - WebGPU: warms pipelines via `createRenderPipelineAsync` when available and hands the live
 ///   Pass-2 `Renderer` directly into `ReadyGpu` so `gpu_side` skips a 3rd `Renderer::try_new`.
-/// - WebGL2: when `KHR_parallel_shader_compile` is supported, builds and links the real `Renderer`
-///   once across browser turns via `pipelines::warm_webgl2` and hands it straight into `gpu_side`;
-///   otherwise yields a browser macrotask so synchronous `Renderer::try_new` runs in its own task.
+/// - WebGL2: builds and links the real `Renderer` across browser turns via
+///   `pipelines::warm_webgl2` (`KHR_parallel_shader_compile` deferred polling when available, or
+///   staggered per-stage warm-up with `fenceSync` + `flush()` + `SYNC_STATUS` polling into
+///   `GlContext::program_cache` otherwise) and hands it straight into `gpu_side`.
 #[inline(never)]
 fn deliver_gpu(req: DeliverGpu) -> Pin<Box<dyn Future<Output = ()>>> {
     Box::pin(deliver_gpu_inner(req))

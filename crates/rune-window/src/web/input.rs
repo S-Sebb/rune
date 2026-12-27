@@ -213,8 +213,11 @@ impl MouseDelta {
 }
 
 pub(crate) fn wheel_delta(window: &Window, event: &WheelEvent) -> Option<MouseScrollDelta> {
+    // Read `deltaMode` before `deltaX`/`deltaY`: Firefox only preserves `DOM_DELTA_LINE` if
+    // `deltaMode` is read first.
+    let mode = event.delta_mode();
     let (x, y) = (-event.delta_x(), -event.delta_y());
-    match event.delta_mode() {
+    match mode {
         WheelEvent::DOM_DELTA_LINE => Some(MouseScrollDelta::LineDelta(x as f32, y as f32)),
         WheelEvent::DOM_DELTA_PIXEL => {
             Some(MouseScrollDelta::PixelDelta(LogicalPosition::new(x, y).to_physical(scale_factor(window))))

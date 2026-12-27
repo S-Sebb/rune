@@ -117,6 +117,67 @@ pub(crate) struct PendingLink {
     pub(crate) target_slot: Rc<RefCell<Option<GlLinkedBindings>>>,
 }
 
+/// Poll outcome for [`GlCompileFence`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlFencePoll {
+    /// Queued shader compile/link commands have not yet reached the fence.
+    Pending,
+    /// Queued GPU commands before the fence have completed; `LINK_STATUS` can be read without stalling.
+    Signaled,
+    /// The WebGL2 context was lost while waiting for the fence.
+    ContextLost,
+}
+
+/// RAII WebGL2 `WebGlSync` fence created via `fenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0)` +
+/// `flush()` to wait asynchronously for queued `compileShader` / `linkProgram` commands to
+/// complete in the GPU process / driver before reading back `LINK_STATUS`.
+///
+/// Dropping deletes the `WebGlSync` handle so page quit, error, or context loss never leaks a
+/// GL sync object.
+pub struct GlCompileFence {
+    ctx: Rc<GlContext>,
+    sync: Option<WebGlSync>,
+}
+
+impl GlCompileFence {
+    pub(crate) fn new(ctx: Rc<GlContext>) -> Option<Self> {
+        if ctx.is_lost() {
+            return None;
+        }
+        let sync = ctx.gl.fence_sync(Gl::SYNC_GPU_COMMANDS_COMPLETE, 0)?;
+        ctx.gl.flush();
+        Some(Self { ctx, sync: Some(sync) })
+    }
+
+    #[must_use]
+    pub fn poll(&self) -> GlFencePoll {
+        if self.ctx.is_lost() {
+            return GlFencePoll::ContextLost;
+        }
+        let Some(sync) = self.sync.as_ref() else {
+            return GlFencePoll::Signaled;
+        };
+        let status = self.ctx.gl.get_sync_parameter(sync, Gl::SYNC_STATUS);
+        if status.as_f64() == Some(Gl::SIGNALED as f64) {
+            GlFencePoll::Signaled
+        } else if self.ctx.is_lost() {
+            GlFencePoll::ContextLost
+        } else if status.as_f64() == Some(Gl::UNSIGNALED as f64) {
+            GlFencePoll::Pending
+        } else {
+            GlFencePoll::Signaled
+        }
+    }
+}
+
+impl Drop for GlCompileFence {
+    fn drop(&mut self) {
+        if let Some(sync) = self.sync.take() {
+            self.ctx.gl.delete_sync(Some(&sync));
+        }
+    }
+}
+
 /// Pending `on_submitted_work_done` fence synced on `Device::poll()`.
 pub(crate) struct PendingFence {
     pub(crate) sync: Option<WebGlSync>,
@@ -832,6 +893,14 @@ impl GlDevice {
     #[must_use]
     pub fn stage_srgb_present(&self) -> Option<GlStagedProgram> {
         GlStagedProgram::srgb_present(Rc::clone(&self.ctx))
+    }
+
+    /// Creates an RAII `SYNC_GPU_COMMANDS_COMPLETE` fence and calls `gl.flush()` so callers can
+    /// poll `SYNC_STATUS` until queued `compileShader` / `linkProgram` commands finish before
+    /// reading back `LINK_STATUS`.
+    #[must_use]
+    pub fn create_compile_fence(&self) -> Option<GlCompileFence> {
+        GlCompileFence::new(Rc::clone(&self.ctx))
     }
 
     #[must_use]

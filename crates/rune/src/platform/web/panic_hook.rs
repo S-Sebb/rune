@@ -170,6 +170,11 @@ pub(super) fn is_panicked() -> bool {
     GATE.with(web_math::panic::PanicGate::is_panicked)
 }
 
+/// Whether a fatal panic (as opposed to an explicit `rune::web::shutdown()`) has been observed.
+pub(super) fn is_fatal_panic() -> bool {
+    TEARDOWN.with(|slot| slot.get() != PanicTeardownState::Live)
+}
+
 /// Temporarily sets the active [`crate::PanicPhase`] for the current scope.
 pub(super) fn enter_phase(phase: crate::PanicPhase) -> PhaseGuard {
     let prev = PHASE.with(|slot| slot.replace(phase));

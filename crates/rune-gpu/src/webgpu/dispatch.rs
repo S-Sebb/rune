@@ -31,7 +31,7 @@ use crate::webgl2::command::{
     GlColorAttachment, GlCommandBuffer, GlCommandEncoder, GlComputePass, GlDepthStencilAttachment,
     GlRenderPass,
 };
-use crate::webgl2::context::{GlAdapter, GlDevice, GlErrorScopeGuard, GlInstance};
+use crate::webgl2::context::{GlAdapter, GlCompileFence, GlDevice, GlErrorScopeGuard, GlInstance};
 use crate::webgl2::pipeline::{
     GlBindGroup, GlBindGroupLayout, GlBoundResource, GlComputePipeline, GlPipelineLayout,
     GlRenderPipeline, GlRenderPipelineSpec, GlShaderModule, GlStagedProgram,
@@ -298,6 +298,12 @@ impl Device {
     #[doc(hidden)] #[must_use] pub fn webgl2_stage_srgb_present(&self) -> Option<GlStagedProgram> {
         match self {
             Self::WebGl2(d) => d.stage_srgb_present(),
+            Self::WebGpu(_) => None,
+        }
+    }
+    #[doc(hidden)] #[must_use] pub fn webgl2_create_compile_fence(&self) -> Option<GlCompileFence> {
+        match self {
+            Self::WebGl2(d) => d.create_compile_fence(),
             Self::WebGpu(_) => None,
         }
     }

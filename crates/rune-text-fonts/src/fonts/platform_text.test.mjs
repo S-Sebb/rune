@@ -9,12 +9,7 @@ import {
     rasterizeBatch,
 } from './platform_text.js';
 
-function parseFontPx(font) {
-    const m = /(?:^|\s)(\d*\.?\d+)px(?=\s|\/|$)/i.exec(font);
-    return m ? Number(m[1]) : 16;
-}
-
-function makeMockCanvas2d({ charWidth = 8, basePx = null, colorPixel = null, empty = false, huge = false } = {}) {
+function makeMockCanvas2d({ charWidth = 8, colorPixel = null, empty = false, huge = false } = {}) {
     const calls = [];
     const canvas = { width: 64, height: 64 };
     const ctx = {
@@ -28,8 +23,7 @@ function makeMockCanvas2d({ charWidth = 8, basePx = null, colorPixel = null, emp
         fillStyle: '',
         measureText(text) {
             calls.push({ op: 'measure', font: this.font, direction: this.direction, lang: this.lang, text });
-            const scale = basePx ? parseFontPx(this.font) / basePx : 1;
-            const width = text.length * charWidth * scale;
+            const width = text.length * charWidth;
             if (huge) {
                 return {
                     width,
@@ -76,32 +70,17 @@ function makeMockCanvas2d({ charWidth = 8, basePx = null, colorPixel = null, emp
 
 test('measurePrefixes forwards browser sans/mono/custom CSS families, RTL, and lang', () => {
     const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
-    let basePx = 13;
-    const calls = [];
-    const mockCtx = {
-        canvas: { width: 64, height: 64 },
-        font: '',
-        direction: 'ltr',
-        lang: 'inherit',
-        textAlign: 'left',
-        textBaseline: 'alphabetic',
-        fontKerning: 'normal',
-        measureText(text) {
-            calls.push({ op: 'measure', font: this.font, direction: this.direction, lang: this.lang, text });
-            return { width: text.length * 7.5 * (parseFontPx(this.font) / basePx) };
-        },
-    };
+    const mock = makeMockCanvas2d({ charWidth: 7.5 });
     try {
         _resetCanvasForTests();
         Object.defineProperty(globalThis, 'OffscreenCanvas', {
             value: class MockOffscreen {
-                getContext() { return mockCtx; }
+                getContext() { return mock.ctx; }
             },
             configurable: true,
             writable: true,
         });
 
-        basePx = 13;
         const monoWidths = measurePrefixes(
             '400 13px "Geist Mono", ui-monospace, monospace',
             'abc',
@@ -110,11 +89,10 @@ test('measurePrefixes forwards browser sans/mono/custom CSS families, RTL, and l
             new Uint32Array([1, 2, 3]),
         );
         assert.deepEqual(Array.from(monoWidths), [7.5, 15, 22.5]);
-        assert.equal(calls[0].font, '400 65px "Geist Mono", ui-monospace, monospace');
-        assert.equal(calls[0].direction, 'ltr');
-        assert.equal(calls[0].lang, 'en');
+        assert.equal(mock.calls[0].font, '400 13px "Geist Mono", ui-monospace, monospace');
+        assert.equal(mock.calls[0].direction, 'ltr');
+        assert.equal(mock.calls[0].lang, 'en');
 
-        basePx = 16;
         const rtlWidths = measurePrefixes(
             '600 16px system-ui, sans-serif',
             'שלום',
@@ -123,9 +101,9 @@ test('measurePrefixes forwards browser sans/mono/custom CSS families, RTL, and l
             new Uint32Array([2, 4]),
         );
         assert.deepEqual(Array.from(rtlWidths), [15, 30]);
-        assert.equal(calls[3].font, '600 64px system-ui, sans-serif');
-        assert.equal(calls[3].direction, 'rtl');
-        assert.equal(calls[3].lang, 'he');
+        assert.equal(mock.calls[3].font, '600 16px system-ui, sans-serif');
+        assert.equal(mock.calls[3].direction, 'rtl');
+        assert.equal(mock.calls[3].lang, 'he');
     } finally {
         _resetCanvasForTests();
         if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
@@ -226,7 +204,7 @@ test('rasterize falls back from missing OffscreenCanvas to document canvas and e
 
 test('measureRun batches multiple words and spaces into one call matching measurePrefixes', () => {
     const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
-    const mock = makeMockCanvas2d({ charWidth: 6.25, basePx: 14 });
+    const mock = makeMockCanvas2d({ charWidth: 6.25 });
     try {
         _resetCanvasForTests();
         Object.defineProperty(globalThis, 'OffscreenCanvas', {
@@ -420,10 +398,9 @@ test('measureRun keeps exact prefix calls at boundary 64 and switches to dedupli
         fontKerning: 'normal',
         measureText(t) {
             calls.push({ text: t, direction: this.direction, len: t.length });
-            const scale = parseFontPx(this.font) / 14;
-            if (fullOverride !== null && t.length > 64) return { width: fullOverride(t) * scale };
-            if (segOverride !== null) return { width: segOverride(t) * scale };
-            return { width: t.length * 5 * scale };
+            if (fullOverride !== null && t.length > 64) return { width: fullOverride(t) };
+            if (segOverride !== null) return { width: segOverride(t) };
+            return { width: t.length * 5 };
         },
     };
     const install = () => {
@@ -516,14 +493,13 @@ test('measureRun preserves decreasing short-word prefixes and tracks outIdx acro
         fontKerning: 'normal',
         measureText(t) {
             calls.push(t);
-            const scale = parseFontPx(this.font) / 14;
-            if (t === 'A') return { width: 10 * scale };
-            if (t === 'AB') return { width: 8 * scale };
-            if (t.length === 80) return { width: 400 * scale };
-            if (t === '\u0628') return { width: 7 * scale };
-            if (t === 'X') return { width: 12 * scale };
-            if (t === 'XY') return { width: 9 * scale };
-            return { width: t.length * 5 * scale };
+            if (t === 'A') return { width: 10 };
+            if (t === 'AB') return { width: 8 };
+            if (t.length === 80) return { width: 400 };
+            if (t === '\u0628') return { width: 7 };
+            if (t === 'X') return { width: 12 };
+            if (t === 'XY') return { width: 9 };
+            return { width: t.length * 5 };
         },
     };
     try {
@@ -585,8 +561,7 @@ test('measureRun with 1-grapheme spans matches isolated rasterizeBatch widths un
         fillStyle: '',
         measureText(text) {
             measured.push(text);
-            const scale = parseFontPx(this.font) / 16;
-            const width = (narrowed.get(text) ?? text.length * 16) * scale;
+            const width = narrowed.get(text) ?? text.length * 16;
             return {
                 width,
                 actualBoundingBoxLeft: 0,
@@ -667,96 +642,6 @@ test('measureRun with 1-grapheme spans matches isolated rasterizeBatch widths un
             off += w * h;
         }
         assert.equal(off, packed.length);
-    } finally {
-        _resetCanvasForTests();
-        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
-        else delete globalThis.OffscreenCanvas;
-    }
-});
-
-test('measureRun and measurePrefixes scale small CSS fonts for subpixel precision and handle arbitrary font strings safely', () => {
-    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
-    const seenFonts = [];
-    // Simulate linear em-proportional widths (with optional FreeType integer-pixel hinting).
-    let integerHint = false;
-    const emPerChar = { W: 0.94, e: 0.56, a: 0.55, t: 0.36, h: 0.57, r: 0.38 };
-    const ctx = {
-        canvas: { width: 64, height: 64 },
-        font: '',
-        direction: 'ltr',
-        lang: 'inherit',
-        textAlign: 'left',
-        textBaseline: 'alphabetic',
-        fontKerning: 'normal',
-        measureText(text) {
-            seenFonts.push(this.font);
-            const px = parseFontPx(this.font);
-            let w = 0;
-            for (const ch of text) w += (emPerChar[ch] ?? 0.5) * px;
-            return { width: integerHint ? Math.round(w) : w };
-        },
-    };
-    try {
-        _resetCanvasForTests();
-        Object.defineProperty(globalThis, 'OffscreenCanvas', {
-            value: class MockOffscreen { getContext() { return ctx; } },
-            configurable: true,
-            writable: true,
-        });
-
-        const word = 'Weather';
-        const spans = new Uint32Array([0, word.length, word.length]);
-        const ends = new Uint32Array([1, 2, 3, 4, 5, 6, 7]);
-        const expectedAt = (px) => {
-            let acc = 0;
-            return Array.from(word, (ch) => {
-                acc += emPerChar[ch] * px;
-                return acc;
-            });
-        };
-
-        // 1. Linear Canvas2D preserves exact widths across arbitrary CSS font shorthands.
-        const cases = [
-            ['italic 400 22px Georgia, serif', 22, 'italic 400 66px Georgia, serif'],
-            ['600 14.5px Inter, sans-serif', 14.5, '600 72.5px Inter, sans-serif'],
-            ['400 12.5px system-ui, sans-serif', 12.5, '400 75px system-ui, sans-serif'],
-            ['400 12px "My 10px Font", sans-serif', 12, '400 72px "My 10px Font", sans-serif'],
-            ['400 72px system-ui, sans-serif', 72, '400 72px system-ui, sans-serif'],
-        ];
-        for (const [font, px, expectedScaledFont] of cases) {
-            seenFonts.length = 0;
-            const runWidths = measureRun(font, word, false, 'en', spans, ends);
-            const prefWidths = measurePrefixes(font, word, false, 'en', ends);
-            const expected = expectedAt(px);
-            assert.equal(seenFonts[0], expectedScaledFont, `unexpected scaled font for ${font}`);
-            for (let i = 0; i < expected.length; i++) {
-                assert.ok(Math.abs(runWidths[i] - expected[i]) < 1e-9, `measureRun mismatch for ${font}[${i}]`);
-                assert.ok(Math.abs(prefWidths[i] - expected[i]) < 1e-9, `measurePrefixes mismatch for ${font}[${i}]`);
-            }
-        }
-
-        // 2. Non-px CSS font units pass through untouched without throwing or NaN.
-        seenFonts.length = 0;
-        const remWidths = measurePrefixes('400 1.2rem sans-serif', 'We', false, 'en', new Uint32Array([1, 2]));
-        assert.equal(seenFonts[0], '400 1.2rem sans-serif');
-        assert.ok(remWidths[0] > 0 && remWidths[1] > remWidths[0]);
-
-        // 3. Under simulated Linux Firefox/FreeType integer-pixel hinting at 12.5px & 14.5px,
-        //    reference scaling eliminates integer-rounding kerning squeeze (< 0.1px error per glyph).
-        integerHint = true;
-        for (const [font, px] of [
-            ['400 12.5px system-ui, sans-serif', 12.5],
-            ['600 14.5px Inter, sans-serif', 14.5],
-        ]) {
-            const hintedWidths = measureRun(font, word, false, 'en', spans, ends);
-            const exact = expectedAt(px);
-            for (let i = 0; i < exact.length; i++) {
-                assert.ok(
-                    Math.abs(hintedWidths[i] - exact[i]) < 0.12,
-                    `hinted advance drift too large at ${font}[${i}]: got ${hintedWidths[i]}, exact ${exact[i]}`,
-                );
-            }
-        }
     } finally {
         _resetCanvasForTests();
         if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);

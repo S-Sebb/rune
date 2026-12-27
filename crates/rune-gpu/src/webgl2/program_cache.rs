@@ -95,8 +95,9 @@ impl<P> GlProgramCache<P> {
 ///
 /// All `CompileVs`, `CompileFs`, and `Link` calls are submitted first (1 stage per macrotask turn)
 /// so the browser paints and processes input between every stage and Firefox's GPU process / Mesa
-/// driver threads can compile shaders in the background, followed by a brief `Settle` pause and
-/// per-program `Finalize` (`LINK_STATUS`) checks (1 program per macrotask turn).
+/// driver threads can compile shaders in the background, followed by `Settle` (which submits a
+/// `SYNC_GPU_COMMANDS_COMPLETE` fence + `flush()` and polls `SYNC_STATUS` across macrotask turns)
+/// and per-program `Finalize` (`LINK_STATUS`) checks (1 program per macrotask turn).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaggeredWarmOp {
     CompileVs(usize),
@@ -124,24 +125,6 @@ pub fn plan_staggered_ops(program_count: usize) -> Vec<StaggeredWarmOp> {
         ops.push(StaggeredWarmOp::Finalize(idx));
     }
     ops
-}
-
-/// Deduplicates a slice of `(GlProgramKey, T)` warm-up candidates against both `cache` and earlier
-/// items in the same batch, preserving first-seen order.
-pub fn filter_uncached_batch<P, T>(
-    cache: &GlProgramCache<P>,
-    items: impl IntoIterator<Item = (GlProgramKey, T)>,
-) -> Vec<(GlProgramKey, T)> {
-    let mut seen: Vec<GlProgramKey> = Vec::new();
-    let mut out = Vec::new();
-    for (key, item) in items {
-        if cache.contains(&key) || seen.contains(&key) {
-            continue;
-        }
-        seen.push(key);
-        out.push((key, item));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -256,12 +239,15 @@ mod tests {
         let unfaded = ("vs_unfaded", "fs_unfaded");
 
         // Duplicate Windfoil entry in the same batch must be deduplicated cleanly.
-        let batch = filter_uncached_batch(
-            &gl.cache,
-            [windfoil, compact, windfoil, unfaded]
-                .into_iter()
-                .map(|(v, f)| (GlProgramKey::from_sources(v, f), (v, f))),
-        );
+        let mut batch = Vec::new();
+        let mut seen = Vec::new();
+        for (v, f) in [windfoil, compact, windfoil, unfaded] {
+            let key = GlProgramKey::from_sources(v, f);
+            if !gl.cache.contains(&key) && !seen.contains(&key) {
+                seen.push(key);
+                batch.push((key, (v, f)));
+            }
+        }
         assert_eq!(batch.len(), 3);
 
         let ops = plan_staggered_ops(batch.len());
@@ -307,15 +293,13 @@ mod tests {
         assert_ne!(p_compact_a, p_unfaded);
         assert_eq!((gl.compile_vs_calls, gl.compile_fs_calls, gl.link_calls, gl.finalize_calls), (3, 3, 3, 3));
 
-        // Re-running filter_uncached_batch for the same shaders schedules zero turns.
-        let second_batch = filter_uncached_batch(
-            &gl.cache,
-            [windfoil, compact, unfaded]
-                .into_iter()
-                .map(|(v, f)| (GlProgramKey::from_sources(v, f), (v, f))),
-        );
-        assert!(second_batch.is_empty());
-        assert!(plan_staggered_ops(second_batch.len()).is_empty());
+        // Re-staging the same shaders after warming hits `GlProgramCache` and schedules zero turns.
+        let second_count = [windfoil, compact, unfaded]
+            .into_iter()
+            .filter(|(v, f)| !gl.cache.contains(&GlProgramKey::from_sources(v, f)))
+            .count();
+        assert_eq!(second_count, 0);
+        assert!(plan_staggered_ops(second_count).is_empty());
     }
 
     #[test]

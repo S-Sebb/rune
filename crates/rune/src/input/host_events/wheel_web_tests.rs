@@ -978,6 +978,11 @@ fn web_linux_wayland_fractional_125_notched_wheel_eases_for_chrome_and_firefox()
     ff_rt.pointer_move(100.0, 100.0);
     assert_eq!(web_wheel(ff_rt.core_mut(), ff_down, false, false), (true, Some(true)));
     assert!(ff_rt.frame(DT), "Firefox 1.25x DOM_DELTA_LINE must start WheelEase");
+    let ff_mid = scroll_offset(&ff_rt, "board").0;
+    assert!(
+        ff_mid > 0.0 && ff_mid < 60.0,
+        "expected Firefox mid-glide in (0, 60), got {ff_mid}",
+    );
     assert!(settle_frames(&mut ff_rt, 60));
     assert!((scroll_offset(&ff_rt, "board").0 - 60.0).abs() < 1e-2);
 }

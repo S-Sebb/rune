@@ -16,9 +16,9 @@ pub mod resources;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
 pub mod surface;
 
-pub use program_cache::{
-    GlProgramCache, GlProgramKey, StaggeredWarmOp, filter_uncached_batch, plan_staggered_ops,
-};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
+pub use context::{GlCompileFence, GlFencePoll};
+pub use program_cache::{GlProgramCache, GlProgramKey, StaggeredWarmOp, plan_staggered_ops};
 
 use crate::types::{
     AddressMode, BlendFactor, BlendOperation, CompareFunction, DeviceType, Face, FilterMode,

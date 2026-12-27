@@ -11,10 +11,10 @@
 //!     `device` synchronously before awaiting, and settles/replays each group independently via
 //!     `settleRange` into `DevicePipelineCache` without constructing a second `Renderer` or
 //!     overwriting entries already built by Frame 1.
-//! - WebGL2 (`KHR_parallel_shader_compile`): enables deferred linking on `wgpu_hal::gles::Device`,
-//!   constructs the real `Renderer` once (because `wgpu-hal::gles` keys `program_cache` on
-//!   monotonic `ShaderId`), turns deferred linking back off, polls `COMPLETION_STATUS_KHR` across
-//!   browser turns through `gl_links::GlLinkState`, and hands the verified `Renderer` to `gpu_side`.
+//! - WebGL2: uses `KHR_parallel_shader_compile` deferred polling through `gl_links::GlLinkState`
+//!   when available, or staggered per-stage warm-up with `fenceSync` + `flush()` + `SYNC_STATUS`
+//!   polling into `GlContext::program_cache` otherwise, and hands the verified `Renderer` to
+//!   `gpu_side`.
 
 use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
@@ -468,18 +468,72 @@ fn build_deferred(
     }
 }
 
-/// Brief macrotask pause after submitting staggered `compileShader` + `linkProgram` calls so
-/// `CpuPainter` paints a frame and Firefox's GPU process / Mesa background shader threads compile
-/// in parallel before the first `LINK_STATUS` readback.
+/// Polling interval for `SYNC_STATUS` while waiting for a WebGL2 compile/link fence to signal.
 #[cfg(feature = "webgl")]
-const STAGGER_LINK_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(16);
+const STAGGER_FENCE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// Safety ceiling for polling a WebGL2 compile/link fence so a pathological driver that fails to
+/// signal `SYNC_STATUS` still falls through to `Finalize` instead of spinning forever.
+#[cfg(feature = "webgl")]
+const STAGGER_FENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(feature = "webgl")]
+enum FenceWaitOutcome {
+    Ready,
+    ContextLost,
+    Aborted,
+}
+
+/// Inserts a `SYNC_GPU_COMMANDS_COMPLETE` fence + `gl.flush()` after staggered shader compilation
+/// and linking, then polls `SYNC_STATUS` every 8 ms across browser turns until the GPU process /
+/// driver finishes compiling and linking (avoiding multi-hundred-ms `LINK_STATUS` stalls on
+/// Firefox/Mesa without `KHR_parallel_shader_compile`).
+#[cfg(feature = "webgl")]
+async fn wait_compile_fence(
+    device: &rune_gpu::Device,
+    quitting: &std::sync::atomic::AtomicBool,
+) -> FenceWaitOutcome {
+    use std::sync::atomic::Ordering;
+    use rune_gpu::webgl2::GlFencePoll;
+
+    if quitting.load(Ordering::Acquire) {
+        return FenceWaitOutcome::Aborted;
+    }
+    if device.is_lost() {
+        return FenceWaitOutcome::ContextLost;
+    }
+    let Some(fence) = device.webgl2_create_compile_fence() else {
+        return if device.is_lost() {
+            FenceWaitOutcome::ContextLost
+        } else {
+            FenceWaitOutcome::Ready
+        };
+    };
+    let deadline = crate::time::Instant::now() + STAGGER_FENCE_TIMEOUT;
+    loop {
+        super::sleep_turn(STAGGER_FENCE_POLL_INTERVAL).await;
+        if quitting.load(Ordering::Acquire) {
+            return FenceWaitOutcome::Aborted;
+        }
+        match fence.poll() {
+            GlFencePoll::Signaled => return FenceWaitOutcome::Ready,
+            GlFencePoll::ContextLost => return FenceWaitOutcome::ContextLost,
+            GlFencePoll::Pending => {
+                if crate::time::Instant::now() >= deadline {
+                    return FenceWaitOutcome::Ready;
+                }
+            }
+        }
+    }
+}
 
 /// Staggered WebGL2 warm-up used when `KHR_parallel_shader_compile` is unavailable (e.g. Linux
 /// Firefox / Zen Browser): submits every core program's `compileShader(VS)`, `compileShader(FS)`,
-/// and `linkProgram` one stage per `yield_turn().await`, pauses one frame for background GPU
-/// process / driver compilation, then finalizes `LINK_STATUS` one program per `yield_turn().await`
-/// into `GlContext::program_cache`. Final `Renderer::try_new` + `prewarm_compact_glyph_pipeline`
-/// then hit cached linked programs in < 2 ms with zero double-compilation.
+/// and `linkProgram` one stage per `yield_turn().await`, inserts a `SYNC_GPU_COMMANDS_COMPLETE`
+/// fence + `flush()` and polls `SYNC_STATUS` every 8 ms until signaled, then finalizes
+/// `LINK_STATUS` one program per `yield_turn().await` into `GlContext::program_cache`. Final
+/// `Renderer::try_new` + `prewarm_compact_glyph_pipeline` then hit cached linked programs in
+/// < 2 ms with zero double-compilation.
 #[cfg(feature = "webgl")]
 async fn warm_webgl2_staggered(
     device: &rune_gpu::Device,
@@ -618,7 +672,17 @@ async fn warm_webgl2_staggered(
                 super::yield_turn().await;
             }
             StaggeredWarmOp::Settle => {
-                super::sleep_turn(STAGGER_LINK_SETTLE_DELAY).await;
+                if slots.iter().any(|s| s.staged.is_some()) {
+                    match wait_compile_fence(device, quitting).await {
+                        FenceWaitOutcome::Ready => {}
+                        FenceWaitOutcome::ContextLost => {
+                            return WebGlWarm::Failed(
+                                "WebGL2 context lost while compiling shaders".into(),
+                            );
+                        }
+                        FenceWaitOutcome::Aborted => return WebGlWarm::Aborted,
+                    }
+                }
             }
             StaggeredWarmOp::Finalize(idx) => {
                 if let Some(staged) = slots[idx].staged.take()
@@ -687,9 +751,14 @@ async fn warm_webgl2_staggered(
                 if let Err(err) = staged.link() {
                     return WebGlWarm::Failed(format!("the GPU rejected Rune's shader: {err}"));
                 }
-                super::sleep_turn(STAGGER_LINK_SETTLE_DELAY).await;
-                if quitting.load(Ordering::Acquire) {
-                    return WebGlWarm::Aborted;
+                match wait_compile_fence(device, quitting).await {
+                    FenceWaitOutcome::Ready => {}
+                    FenceWaitOutcome::ContextLost => {
+                        return WebGlWarm::Failed(
+                            "WebGL2 context lost while compiling shaders".into(),
+                        );
+                    }
+                    FenceWaitOutcome::Aborted => return WebGlWarm::Aborted,
                 }
                 if let Err(err) = staged.finalize() {
                     return WebGlWarm::Failed(format!("the GPU rejected Rune's shader: {err}"));

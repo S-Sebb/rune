@@ -702,6 +702,10 @@ async fn yield_turn() {
 
 /// Waits `delay` on the browser's timer queue before resuming the async task, cancelling its
 /// timer automatically on fatal panic or `rune::web::shutdown()`.
+///
+/// On explicit shutdown (non-fatal), cancelling a pending timer still resolves its Promise so
+/// suspended async tasks (such as `warm_webgl2` / `deliver_gpu`) wake immediately, observe
+/// `quitting`, drop RAII GL objects, and call `device.destroy()` instead of stranding forever.
 async fn sleep_turn(delay: Duration) {
     if panic_hook::is_panicked() {
         return;
@@ -717,14 +721,24 @@ async fn sleep_turn(delay: Duration) {
         let done = resolve.clone();
         match rune_core::time::web_timers::OneShotTimer::timeout(window.as_ref(), ms, move || {
             let _ = cb_slot.take();
-            if !panic_hook::is_panicked() {
+            if !panic_hook::is_fatal_panic() {
                 done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             }
         }) {
             Some(timer) if timer.is_pending() && !panic_hook::is_panicked() => {
-                cleanup_slot.set(Some(panic_hook::register_cleanup(move || drop(timer))));
+                let cancel_resolve = resolve.clone();
+                cleanup_slot.set(Some(panic_hook::register_cleanup(move || {
+                    drop(timer);
+                    if !panic_hook::is_fatal_panic() {
+                        cancel_resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+                    }
+                })));
             }
-            Some(_) => {}
+            Some(_) => {
+                if !panic_hook::is_fatal_panic() {
+                    resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+                }
+            }
             None => {
                 resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             }
