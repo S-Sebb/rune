@@ -96,16 +96,21 @@ impl Renderer {
     }
 
     /// Builds (and caches in `DevicePipelineCache` unless bypassed via `without_pipeline_cache`)
-    /// the `24 B` compact gray-glyph pipeline for this renderer's primary and layer formats so
-    /// browser WebGPU async warming pre-compiles `glyph_compact.wgsl` before Frame 1 text runs.
+    /// the `24 B` compact gray-glyph pipelines (`glyph_compact.wgsl` and
+    /// `glyph_compact_unfaded.wgsl`) for this renderer's primary and layer formats so browser
+    /// WebGPU/WebGL2 warm-up pre-compiles both variants before Frame 1 text runs.
     #[doc(hidden)]
     pub fn prewarm_compact_glyph_pipeline(&self, device: &rune_gpu::Device) {
         if !self.compact_glyphs_allowed() || !supports_compact_glyphs(device) { return; }
         let mut base = super::pipeline::get_or_build_base(device, self.uber_key, &self.bind_layout);
         let _ = super::pipeline::get_or_build_pipeline(device, self.uber_key, &mut base, self.format);
+        #[cfg(any(feature = "uber-shaders", test))]
+        let _ = super::pipeline::get_or_build_unfaded_pipeline(device, self.uber_key, &mut base, self.format);
         let layer_fmt = self.layer_format();
         if layer_fmt != self.format {
             let _ = super::pipeline::get_or_build_pipeline(device, self.uber_key, &mut base, layer_fmt);
+            #[cfg(any(feature = "uber-shaders", test))]
+            let _ = super::pipeline::get_or_build_unfaded_pipeline(device, self.uber_key, &mut base, layer_fmt);
         }
     }
 

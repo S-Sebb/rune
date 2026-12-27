@@ -139,7 +139,13 @@ fn record_zoom_notch_counts(ai: f64, zoom: f64, unique: &mut UniqueK) -> bool {
 
 /// Validates that the zoom-invariant scroll distance per 120-unit tick (`120 * |delta| / |wheelDelta|`,
 /// bounded across `wheelDelta` truncation `[ai, ai + 1)`) is plausible for a discrete mouse wheel
-/// rather than a tiny/fractional high-resolution wheel delta or a non-3× continuous touchpad ratio.
+/// rather than a tiny/fractional high-resolution wheel delta or a continuous touchpad ratio.
+///
+/// On non-macOS platforms, accepts any `32.0..=4000.0` DIP step per 120-unit tick so Linux
+/// Wayland / KDE Plasma scroll-speed multipliers (e.g. `50`, `80`, `120`, `150` DIPs at
+/// `wheelDeltaY = -120`) ease smoothly alongside standard Windows `100/3` line multiples and
+/// GTK `53.33` px steps, while still rejecting tiny `< 32` DIP deltas; Blink/WebKit's
+/// `wheelDelta ≈ -3 * delta` continuous trackpad formula is rejected upstream before this check.
 #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
 fn is_plausible_discrete_step_dips(ad: f64, ai: f64, is_mac: bool) -> bool {
     let tol = 0.05_f64.max(ad * 1e-4);
@@ -148,18 +154,9 @@ fn is_plausible_discrete_step_dips(ad: f64, ai: f64, is_mac: bool) -> bool {
     let step_lo = (120.0 * d_lo) / (ai + 1.0);
     let step_hi = (120.0 * d_hi) / ai;
     if is_mac {
-        return step_hi >= 4.0 && step_lo <= 4000.0;
-    }
-    if step_hi < 32.0 || step_lo > 4000.0 {
-        return false;
-    }
-    const WIN_LINE_DIPS: f64 = 100.0 / 3.0;
-    let l_min = (step_lo / WIN_LINE_DIPS).ceil().max(1.0) as i32;
-    let l_max = (step_hi / WIN_LINE_DIPS).floor().min(120.0) as i32;
-    if l_min <= l_max {
-        true
+        step_hi >= 4.0 && step_lo <= 4000.0
     } else {
-        (step_lo..=step_hi).contains(&120.0) || (step_hi >= 53.0 && step_lo <= 160.0 / 3.0)
+        step_hi >= 32.0 && step_lo <= 4000.0
     }
 }
 
@@ -236,7 +233,7 @@ fn is_plausible_discrete_step_dips(ad: f64, ai: f64, is_mac: bool) -> bool {
         return None;
     }
     // Reject implausible zoom-invariant scroll distances per 120-unit tick (`120 * |d| / |wd|`),
-    // filtering tiny/fractional high-res deltas and non-3× continuous touchpad ratios.
+    // filtering tiny `< 32` DIP deltas (or `< 4` on macOS) and extreme outliers (`> 4000` DIPs).
     if !is_plausible_discrete_step_dips(f64::from(d.abs()), ai, is_mac) {
         return None;
     }
@@ -263,7 +260,7 @@ fn is_plausible_discrete_step_dips(ad: f64, ai: f64, is_mac: bool) -> bool {
         }
     } else {
         // Support direct `1×`-OS custom zoom factors (e.g. `115%` -> `wd = -104`); discrete
-        // Windows/Linux line-step geometry is already enforced by `is_plausible_discrete_step_dips`.
+        // Windows/Linux step-size bounds (`32..=4000` DIPs/tick) are enforced above.
         matched |= record_zoom_notch_counts(ai, s, &mut unique);
         for n in 8..=40 {
             let os = f64::from(n) * 0.125;

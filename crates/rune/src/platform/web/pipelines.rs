@@ -797,6 +797,67 @@ async fn warm_webgl2_staggered(
     WebGlWarm::Ready(renderer)
 }
 
+/// Pre-warms `glyph_compact` and `glyph_compact_unfaded` on the `KHR_parallel_shader_compile`
+/// WebGL2 path after the primary uber program has linked, isolated from Windfoil's `GlLinkState`
+/// fallback so an optional compact-glyph link rejection degrades cleanly to wide glyphs without
+/// discarding Windfoil. Once all deferred compact links finish, populates `DevicePipelineCache`
+/// from `GlContext::program_cache` with zero additional GL shader compiles.
+#[cfg(feature = "webgl")]
+async fn prewarm_compact_glyphs_parallel(
+    device: &rune_gpu::Device,
+    renderer: &mut Renderer,
+    quitting: &std::sync::atomic::AtomicBool,
+) -> Result<(), Option<String>> {
+    use std::sync::atomic::Ordering;
+    use crate::platform::gl_links::{GL_LINK_POLL_INTERVAL, GL_LINK_TIMEOUT};
+    use crate::time::Instant;
+
+    if quitting.load(Ordering::Acquire) {
+        return Err(None);
+    }
+    {
+        struct DeferGuard<'a>(&'a rune_gpu::Device);
+        impl Drop for DeferGuard<'_> {
+            fn drop(&mut self) {
+                set_defer_links(self.0, false);
+            }
+        }
+        set_defer_links(device, true);
+        let _guard = DeferGuard(device);
+        crate::render::without_pipeline_cache(|| {
+            renderer.core.prewarm_compact_glyph_pipeline(device);
+        });
+    }
+    let deadline = Instant::now() + GL_LINK_TIMEOUT;
+    let mut failed = false;
+    while pending_links(device) > 0 {
+        super::sleep_turn(GL_LINK_POLL_INTERVAL).await;
+        if quitting.load(Ordering::Acquire) {
+            return Err(None);
+        }
+        let outcome = poll_links(device);
+        if outcome.context_lost {
+            return Err(Some("WebGL2 context lost while compiling shaders".into()));
+        }
+        if outcome.error.is_some() {
+            failed = true;
+        }
+        if outcome.pending == 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            failed = true;
+            break;
+        }
+    }
+    if failed {
+        renderer.core.mark_compact_glyphs_failed();
+    } else {
+        renderer.core.prewarm_compact_glyph_pipeline(device);
+    }
+    Ok(())
+}
+
 /// Compiles and links the real WebGL2 `Renderer` for `format` without freezing the browser main
 /// thread: uses `KHR_parallel_shader_compile` deferred polling when exposed, or staggered
 /// per-stage macrotask warm-up into `GlContext::program_cache` otherwise.
@@ -893,8 +954,15 @@ pub(super) async fn warm_webgl2(
                     });
                 }
                 GlLinkEffect::Deliver => {
-                    crate::marks::mark("web.gpu.warmed");
-                    return WebGlWarm::Ready(renderer.expect("deferred WebGL2 renderer"));
+                    let mut ready = renderer.expect("deferred WebGL2 renderer");
+                    match prewarm_compact_glyphs_parallel(device, &mut ready, quitting).await {
+                        Ok(()) => {
+                            crate::marks::mark("web.gpu.warmed");
+                            return WebGlWarm::Ready(ready);
+                        }
+                        Err(Some(reason)) => return WebGlWarm::Failed(reason),
+                        Err(None) => return WebGlWarm::Aborted,
+                    }
                 }
                 GlLinkEffect::Fail(reason) => {
                     drop(renderer);

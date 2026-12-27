@@ -223,6 +223,15 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
     meta: Option<WebWheelMeta>,
 ) -> WheelInput {
     let shift = !is_mac && mods.shift && !mods.ctrl;
+    // On the web, `DOM_DELTA_LINE` (`MouseScrollDelta::LineDelta`) is only emitted by mouse
+    // wheels (Firefox / Gecko; touchpads always emit `DOM_DELTA_PIXEL`). KDE Plasma 6 and
+    // `REL_WHEEL_HI_RES` wheels emit fractional line deltas (e.g. `0.25`, `1.5`, `2.4`, `3.6`),
+    // so classify every finite non-zero `LineDelta` as a known mouse-wheel notch while leaving
+    // zero/non-finite deltas un-notched and routing `PixelDelta` through `web_pixel_delta_notch`.
+    let is_line_wheel = matches!(
+        delta,
+        MouseScrollDelta::LineDelta(x, y) if x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0)
+    );
     let mut input = wheel_input_from_delta(
         delta,
         phase,
@@ -234,13 +243,24 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
             points,
             vertical_points: points,
             page: false,
-            source: MouseScrollSource::Unknown,
-            source_kind: WheelSourceKind::Unknown,
+            source: if is_line_wheel {
+                MouseScrollSource::Wheel
+            } else {
+                MouseScrollSource::Unknown
+            },
+            source_kind: if is_line_wheel {
+                WheelSourceKind::Known
+            } else {
+                WheelSourceKind::Unknown
+            },
             is_macos: is_mac,
             is_win_or_linux: !is_mac,
             pinch: false,
         },
     );
+    if matches!(delta, MouseScrollDelta::LineDelta(_, _)) && !is_line_wheel {
+        input.notch = false;
+    }
     if let Some(notch) = web_pixel_delta_notch(delta, scale, is_mac, mods, meta) {
         input.precise = false;
         input.notch = true;

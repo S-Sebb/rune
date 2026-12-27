@@ -746,12 +746,13 @@ fn web_truncation_boundary_and_adversarial_continuous_deltas_never_ease() {
         (80.0, -96.0, 2.0, false),
         (12.5, -15.0, 2.0, false),
         (25.0, -30.0, 2.0, false),
-        // Non-3x continuous ratios
-        (30.0, -60.0, 2.0, false),
+        // Tiny < 32 DIP per-tick deltas and continuous trackpad ratios
         (15.0, -60.0, 2.0, false),
-        (60.0, -120.0, 1.0, false),
-        (80.0, -120.0, 1.0, false),
-        (48.0, -120.0, 1.0, false),
+        (20.0, -120.0, 1.25, false),
+        (31.0, -120.0, 1.25, false),
+        (12.0, -36.0, 1.25, false),
+        (40.0, -120.0, 1.25, false),
+        (32.0, -96.0, 1.25, false),
         // Trackpad truncation boundaries and malformed wheelDelta values
         (40.0 / 1.4, -85.0, 1.4, false), // 140% zoom fast 40 px trackpad swipe (`-3 * 28.57 = -85.71`)
         (40.3, -120.0, 1.0, false),      // 100% zoom truncation boundary (`-3 * 40.3 = -120.9`)
@@ -773,9 +774,16 @@ fn web_truncation_boundary_and_adversarial_continuous_deltas_never_ease() {
             (scroll_offset(&rt, "board").0 - f64::from(dy)).abs() < 1e-2,
             "rejected event must scroll 1:1 immediately for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}",
         );
+        // Sub-pixel offsets (e.g. `dy = 0.5` at `scale = 1.0`) may request a brief RigidGlide
+        // sub-pixel settle frame, so assert `WheelEase` itself is never active and offset stays 1:1.
+        let _ = rt.frame(DT);
         assert!(
-            !rt.frame(DT),
-            "rejected event must schedule zero WheelEase frames for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}",
+            !rt.core().scroll.has_active_wheel_ease(),
+            "rejected event must never start WheelEase for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}",
+        );
+        assert!(
+            (scroll_offset(&rt, "board").0 - f64::from(dy)).abs() < 1e-2,
+            "rejected event must stay at immediate 1:1 offset for dy={dy}, wdy={wdy}, scale={scale}, mac={is_mac}",
         );
 
         let mut strip_rt = Runtime::new((), standalone_strip_view, (300.0, 100.0), Env::new(true, scale));
@@ -939,17 +947,26 @@ fn web_linux_wayland_fractional_125_notched_wheel_eases_for_chrome_and_firefox()
     let plain = Mods::default();
 
     // Linux Chrome/Chromium Wayland DOM_DELTA_PIXEL notches at 1.25x OS HiDPI (100% browser zoom,
-    // wdy = -120) and at 125% browser zoom (1x OS, wdy = -96) across GTK 53/53.33 px, 100 px, and
-    // 120 px step sizes all classify as discrete notches (`notch = true, !precise, ticks = -1`).
+    // wdy = -120) and at 125% browser zoom (1x OS, wdy = -96) across GTK 53/53.33 px, KDE Plasma
+    // custom scroll-speed steps (48, 50, 60, 80, 120, 150 px), and standard 100 px all classify
+    // as discrete notches (`notch = true, !precise, ticks = -1`) and ease smoothly.
     let chrome_cases = [
-        (53.0_f32, -120.0_f32),
+        (48.0_f32, -120.0_f32),
+        (50.0, -120.0),
+        (53.0, -120.0),
         (160.0 / 3.0, -120.0),
+        (60.0, -120.0),
+        (80.0, -120.0),
         (100.0, -120.0),
         (120.0, -120.0),
+        (150.0, -120.0),
+        (50.0 / 1.25, -96.0),
         (53.0 / 1.25, -96.0),
         ((160.0 / 3.0) / 1.25, -96.0),
+        (80.0 / 1.25, -96.0),
         (100.0 / 1.25, -96.0),
         (120.0 / 1.25, -96.0),
+        (150.0 / 1.25, -96.0),
     ];
     for (dy, wdy) in chrome_cases {
         let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), 1.25, plain, false);
@@ -971,6 +988,35 @@ fn web_linux_wayland_fractional_125_notched_wheel_eases_for_chrome_and_firefox()
         assert!(
             (landed - snapped).abs() < 1e-2,
             "expected landed offset ~{snapped} (dy={dy}) at 1.25x, got {landed}",
+        );
+    }
+
+    // Also verify 1.0x KDE/Wayland custom scroll-speed steps (48, 50, 60, 80, 120, 150) classify
+    // as discrete notches while continuous trackpad gestures (`wheelDelta ≈ -3 * delta`), tiny
+    // `< 32` DIP deltas, missing/zero `wheelDelta`, and macOS pixel streams stay precise.
+    for dy in [48.0_f32, 50.0, 60.0, 80.0, 120.0, 150.0] {
+        let input = web_px_input(0.0, dy, Some(0.0), Some(-120.0), 1.0, plain, false);
+        assert!(
+            input.notch && !input.precise && input.ticks == Some(-1.0) && input.ticks_x == Some(0.0),
+            "1.0x KDE discrete step dy={dy} must classify as notch: {input:?}",
+        );
+    }
+    let rejected_continuous = [
+        (40.0_f32, Some(-120.0_f32), 1.25_f32, false), // Blink continuous trackpad (-3 * delta)
+        (32.0, Some(-96.0), 1.25, false),             // Blink continuous trackpad at 125% zoom
+        (16.0, Some(-48.0), 1.25, false),             // trackpad gesture
+        (31.0, Some(-120.0), 1.25, false),            // tiny < 32 DIP delta
+        (20.0, Some(-120.0), 1.25, false),            // tiny < 32 DIP delta
+        (50.0, None, 1.25, false),                    // missing wheelDelta
+        (50.0, Some(0.0), 1.25, false),               // zero wheelDelta
+        (12.0, Some(-36.0), 2.0, true),               // macOS trackpad/momentum stream
+        (3.0, Some(-120.0), 2.0, true),               // macOS tiny < 4 DIP delta
+    ];
+    for (dy, wdy, scale, is_mac) in rejected_continuous {
+        let input = web_px_input(0.0, dy, Some(0.0), wdy, scale, plain, is_mac);
+        assert!(
+            input.precise && !input.notch && input.ticks.is_none(),
+            "continuous/tiny delta must stay precise: dy={dy}, wdy={wdy:?}, scale={scale}, mac={is_mac}: {input:?}",
         );
     }
 
@@ -997,4 +1043,105 @@ fn web_linux_wayland_fractional_125_notched_wheel_eases_for_chrome_and_firefox()
     );
     assert!(settle_frames(&mut ff_rt, 60));
     assert!((scroll_offset(&ff_rt, "board").0 - 60.0).abs() < 1e-2);
+}
+
+#[test]
+fn web_fractional_dom_delta_line_eases_and_preserves_exact_deltas_and_ticks() {
+    let plain = Mods::default();
+    let line_pts = 34.0_f32;
+
+    // KDE Plasma 6 scroll-speed sliders and `REL_WHEEL_HI_RES` mice emit fractional
+    // `DOM_DELTA_LINE` events (e.g. `0.25`, `1.5`, `2.4`, `3.6`): every non-zero `LineDelta`
+    // must classify as `notch = true, precise = false`, preserve exact `dx`/`dy`/`ticks`, and
+    // ease smoothly across frames.
+    for lines in [0.25_f32, 1.5, 2.4, 3.6] {
+        let down = web_mouse_wheel_input(
+            MouseScrollDelta::LineDelta(0.0, -lines),
+            GesturePhase::Moved,
+            1.25,
+            plain,
+            false,
+            line_pts,
+        );
+        let expected_dy = -lines * line_pts;
+        assert!(
+            down.notch && !down.precise && down.ticks == Some(-lines) && down.ticks_x == Some(0.0),
+            "fractional vertical LineDelta(-{lines}) must be a notch: {down:?}",
+        );
+        assert!((down.dy - expected_dy).abs() < 1e-4 && down.dx == 0.0);
+
+        let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.25));
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 100.0);
+        assert_eq!(web_wheel(rt.core_mut(), down, false, false), (true, Some(true)));
+        assert!(rt.frame(DT), "fractional LineDelta(-{lines}) must start WheelEase");
+        let target = f64::from(lines * line_pts);
+        let mid = scroll_offset(&rt, "board").0;
+        assert!(
+            mid > 0.0 && mid < target,
+            "expected mid-glide in (0, {target}) for lines={lines}, got {mid}",
+        );
+        assert!(settle_frames(&mut rt, 60), "fractional LineDelta(-{lines}) ease must settle");
+        let snapped = (target * 1.25).round() / 1.25;
+        let landed = scroll_offset(&rt, "board").0;
+        assert!(
+            (landed - snapped).abs() < 1e-2,
+            "expected landed ~{snapped} for lines={lines}, got {landed}",
+        );
+
+        // Horizontal fractional `DOM_DELTA_LINE` also eases and preserves exact `dx`/`ticks_x`.
+        let right = web_mouse_wheel_input(
+            MouseScrollDelta::LineDelta(-lines, 0.0),
+            GesturePhase::Moved,
+            1.25,
+            plain,
+            false,
+            line_pts,
+        );
+        assert!(
+            right.notch && !right.precise && right.ticks == Some(0.0) && right.ticks_x == Some(-lines),
+            "fractional horizontal LineDelta(-{lines}) must be a notch: {right:?}",
+        );
+        assert!((right.dx - expected_dy).abs() < 1e-4 && right.dy == 0.0);
+    }
+
+    // Zero `LineDelta(0.0, 0.0)` must not classify as a discrete notch.
+    let zero_line = web_mouse_wheel_input(
+        MouseScrollDelta::LineDelta(0.0, 0.0),
+        GesturePhase::Moved,
+        1.25,
+        plain,
+        false,
+        line_pts,
+    );
+    assert!(!zero_line.notch && !zero_line.precise && zero_line.dx == 0.0 && zero_line.dy == 0.0);
+
+    // Known `DOM_DELTA_LINE` wheel breaks a prior touchpad `Precise` latch within `RUN_IDLE` (500 ms).
+    let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+    let trackpad = web_px_input(0.0, 12.0, Some(0.0), Some(-36.0), 1.0, plain, false);
+    assert_eq!(web_wheel(rt.core_mut(), trackpad, false, false), (true, Some(true)));
+    assert!(!rt.frame(DT));
+    assert_eq!(scroll_offset(&rt, "board").0, 12.0);
+    rt.frame(0.05);
+    let frac_wheel = web_mouse_wheel_input(
+        MouseScrollDelta::LineDelta(0.0, -2.4),
+        GesturePhase::Moved,
+        1.0,
+        plain,
+        false,
+        line_pts,
+    );
+    assert_eq!(web_wheel(rt.core_mut(), frac_wheel, false, false), (true, Some(true)));
+    assert!(rt.frame(DT), "DOM_DELTA_LINE wheel must ease even within 500 ms of touchpad");
+    let mid = scroll_offset(&rt, "board").0;
+    assert!(mid > 12.0 && mid < 12.0 + f64::from(2.4 * line_pts), "got {mid}");
+    assert!(settle_frames(&mut rt, 60));
+    let expected_snapped = (12.0 + f64::from(2.4 * line_pts)).round();
+    assert!(
+        (scroll_offset(&rt, "board").0 - expected_snapped).abs() < 1e-2,
+        "expected landed ~{expected_snapped}, got {}",
+        scroll_offset(&rt, "board").0,
+    );
 }

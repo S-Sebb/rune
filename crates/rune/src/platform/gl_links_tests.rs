@@ -476,4 +476,9 @@ fn web_deferred_build_bypasses_pipeline_cache_and_marks_windfoil_unavailable() {
         classic_arm.contains("mark_windfoil_unavailable()"),
         "GlLinkEffect::BuildClassic must mark Windfoil Uber::Unavailable after deferred rejection",
     );
+    let deliver_arm = &pipelines_rs[classic_start + deliver_start..];
+    assert!(
+        deliver_arm.contains("prewarm_compact_glyphs_parallel("),
+        "GlLinkEffect::Deliver must prewarm compact glyph pipelines on the parallel WebGL2 path",
+    );
 }
