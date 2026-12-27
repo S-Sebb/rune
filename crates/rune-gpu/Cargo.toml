@@ -51,7 +51,22 @@ direct-vulkan = []
 direct-webgpu = []
 gles = []
 metal-ray-query = []
-webgl = []
+# Direct first-party WebGL2 GPU backend on `wasm32` backed by offline-precompiled GLSL ES 3.00
+# shaders (zero runtime `naga`/`wgsl-compiler`, zero `wgpu`). Strictly opt-in so non-`webgl`
+# builds omit all WebGL2 code, `web-sys` WebGL2 bindings, and `.glsl` shader archives.
+webgl = [
+    "web-sys/WebGl2RenderingContext",
+    "web-sys/WebGlBuffer",
+    "web-sys/WebGlFramebuffer",
+    "web-sys/WebGlProgram",
+    "web-sys/WebGlRenderbuffer",
+    "web-sys/WebGlSampler",
+    "web-sys/WebGlShader",
+    "web-sys/WebGlSync",
+    "web-sys/WebGlTexture",
+    "web-sys/WebGlUniformLocation",
+    "web-sys/WebGlVertexArrayObject",
+]
 wgpu-metal-fallback = []
 wgpu-webgpu = []
 

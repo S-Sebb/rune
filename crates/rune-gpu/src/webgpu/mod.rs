@@ -8,6 +8,8 @@ pub(crate) mod bindings;
 pub(crate) mod cache;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod command;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
+pub mod dispatch;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod device;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -710,6 +712,7 @@ pub mod exports {
     pub type CommandEncoderDescriptor<'a> =
         crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
 
+    #[cfg(not(feature = "webgl"))]
     pub use super::command::{
         ComputePassDescriptor, ComputePassTimestampWrites,
         RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
@@ -717,10 +720,12 @@ pub mod exports {
         WebGpuCommandEncoder as CommandEncoder, WebGpuComputePass as ComputePass,
         WebGpuRenderPass as RenderPass,
     };
+    #[cfg(not(feature = "webgl"))]
     pub use super::device::{
         ErrorScopeGuard, UncapturedErrorHandler, WebGpuAdapter as Adapter, WebGpuDevice as Device,
         WebGpuInstance as Instance, raw_js_device,
     };
+    #[cfg(not(feature = "webgl"))]
     pub use super::pipeline::{
         BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindingResource,
         BufferBinding, ComputePipelineDescriptor, FragmentState, PipelineCache,
@@ -729,6 +734,7 @@ pub mod exports {
         WebGpuComputePipeline as ComputePipeline, WebGpuPipelineLayout as PipelineLayout,
         WebGpuRenderPipeline as RenderPipeline, WebGpuShaderModule as ShaderModule,
     };
+    #[cfg(not(feature = "webgl"))]
     pub use super::resources::{
         CopyExternalImageSourceInfo, ExternalImageSource, QueueWriteBufferView,
         WebGpuBuffer as Buffer, WebGpuBufferSlice as BufferSlice, WebGpuBufferView as BufferView,
@@ -736,9 +742,29 @@ pub mod exports {
         WebGpuQuerySet as QuerySet, WebGpuQueue as Queue, WebGpuSampler as Sampler,
         WebGpuTexture as Texture, WebGpuTextureView as TextureView,
     };
+    #[cfg(not(feature = "webgl"))]
     pub use super::surface::{
         CurrentSurfaceTexture, WebGpuSurface as Surface, WebGpuSurfaceTexture as SurfaceTexture,
     };
+
+    #[cfg(feature = "webgl")]
+    pub use super::device::UncapturedErrorHandler;
+    #[cfg(feature = "webgl")]
+    pub use super::dispatch::{
+        Adapter, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
+        BindGroupLayoutDescriptor, BindingResource, Buffer, BufferBinding, BufferSlice, BufferView,
+        BufferViewMut, CommandBuffer, CommandEncoder, ComputePass, ComputePassDescriptor,
+        ComputePassTimestampWrites, ComputePipeline, ComputePipelineDescriptor,
+        CurrentSurfaceTexture, Device, ErrorScopeGuard, ExternalTexture, FragmentState, Instance,
+        PipelineLayout, PipelineLayoutDescriptor, QuerySet, Queue, QueueWriteBufferView,
+        RenderPass, RenderPassColorAttachment, RenderPassDepthStencilAttachment,
+        RenderPassDescriptor, RenderPassTimestampWrites, RenderPipeline, RenderPipelineDescriptor,
+        Sampler, ShaderModule, Surface, SurfaceTexture, Texture, TextureView, VertexState,
+    };
+    #[cfg(feature = "webgl")]
+    pub use super::external::{CopyExternalImageSourceInfo, ExternalImageSource};
+    #[cfg(feature = "webgl")]
+    pub use super::pipeline::PipelineCache;
 
     /// Minimal utility compatibility helpers matching `wgpu::util`.
     pub mod util {

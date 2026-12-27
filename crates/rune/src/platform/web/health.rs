@@ -66,8 +66,21 @@ extern "C" {
     fn dispose_webgl_watch(handle: &JsValue);
 }
 
-/// Whether `navigator.gpu` is exposed on this page.
+/// Returns `true` when `globalThis[name]` is set to a JS truthy value.
+#[cfg(feature = "webgl")]
+pub(super) fn global_flag_truthy(name: &str) -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str(name))
+        .ok()
+        .is_some_and(|v| v.is_truthy())
+}
+
+/// Whether `navigator.gpu` is exposed on this page (returns `false` when `RUNE_FORCE_WEBGL2`
+/// explicitly forces WebGL2 testing).
 pub(super) fn has_navigator_gpu() -> bool {
+    #[cfg(feature = "webgl")]
+    if global_flag_truthy("RUNE_FORCE_WEBGL2") {
+        return false;
+    }
     has_navigator_gpu_js()
 }
 
@@ -84,7 +97,15 @@ fn js_device(device: &rune_gpu::Device) -> Option<&JsValue> {
 
 /// The adapter under `device`, as the browser describes it.
 pub(crate) fn summary(device: &rune_gpu::Device) -> String {
-    js_device(device).map_or_else(|| "WebGL2".into(), gpu_summary)
+    if let Some(js) = js_device(device) {
+        return gpu_summary(js);
+    }
+    let info = device.adapter_info();
+    if info.name.is_empty() {
+        "WebGL2".into()
+    } else {
+        format!("WebGL2 ({})", info.name)
+    }
 }
 
 /// Whether `device`'s WebGPU `GPUDevice.adapterInfo` identifies a software/fallback adapter.
@@ -292,6 +313,8 @@ fn install_webgl2_callbacks(
 ) {
     let on_lost_err = Arc::clone(&on_lost);
     let gpu_lost_err = Arc::clone(&gpu_lost);
+    let adapter_name = summary(device);
+    let adapter_name_lost = adapter_name.clone();
     device.on_uncaptured_error(Arc::new(move |error: rune_gpu::Error| {
         error_gen.fetch_add(1, Ordering::Release);
         let kind = match &error {
@@ -300,17 +323,17 @@ fn install_webgl2_callbacks(
             rune_gpu::Error::Internal { .. } => "GPUInternalError",
         };
         let message = error.to_string();
-        let line = log_error_line(&mut log.lock().unwrap_or_else(|e| e.into_inner()), "WebGL2", kind, &message);
+        let line = log_error_line(&mut log.lock().unwrap_or_else(|e| e.into_inner()), &adapter_name, kind, &message);
         if let Some(line) = line {
             web_sys::console::error_1(&line.into());
         }
-        emit_uncaptured_error("WebGL2", kind, &message);
+        emit_uncaptured_error(&adapter_name, kind, &message);
         if terminal {
             gpu_lost_err.store(true, Ordering::Release);
             let PageOnly(slot) = &*on_lost_err;
             let taken = slot.borrow_mut().take();
             if let Some(lost) = taken {
-                lost(format!("uncaptured GPU error ({kind}): {message}, on WebGL2"), false);
+                lost(format!("uncaptured GPU error ({kind}): {message}, on {adapter_name}"), false);
             }
         }
     }));
@@ -320,7 +343,7 @@ fn install_webgl2_callbacks(
         let PageOnly(slot) = &*on_lost;
         let taken = slot.borrow_mut().take();
         if let Some(lost) = taken {
-            lost(format!("{reason:?}: {message}, on WebGL2"), true);
+            lost(format!("{reason:?}: {message}, on {adapter_name_lost}"), true);
         }
     });
 }

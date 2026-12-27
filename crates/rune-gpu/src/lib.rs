@@ -10,6 +10,7 @@ pub mod backend;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod builtin_lib;
 pub mod builtin_dxbc;
+pub mod builtin_glsl;
 pub mod builtin_spv;
 mod bundle;
 mod compact_wide_color;
@@ -100,6 +101,8 @@ mod vulkan_buffer_hazard;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[doc(hidden)]
 pub use crate::vulkan::vk_ffi as vk;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"), test))]
+pub mod webgl2;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub mod webgpu;
 #[cfg(test)]
@@ -113,6 +116,12 @@ pub use backend::describe as describe_gpu;
 pub use builtin_dxbc::{
     BuiltinDxbcEntry, lookup_builtin_dxbc, lookup_builtin_dxbc_with_constants,
     register_builtin_dxbc_library, register_effects_dxbc_library, register_uber_dxbc_library,
+};
+pub use builtin_glsl::{
+    BuiltinGlslEntry, BuiltinGlslStage, GLSL_STAGE_FRAGMENT, GLSL_STAGE_VERTEX,
+    GlslTextureBinding, GlslUniformBinding, ResolvedGlslStage, lookup_builtin_glsl,
+    lookup_builtin_glsl_by_hash, register_builtin_glsl_library, register_effects_glsl_library,
+    register_uber_glsl_library,
 };
 pub use builtin_spv::{
     AlignedSpv, BuiltinSpvEntry, lookup_builtin_spv, lookup_builtin_spv_with_constants,
@@ -198,6 +207,8 @@ pub fn register_uber_shader_library() {
     builtin_dxbc::register_uber_dxbc_library();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     builtin_spv::register_uber_spv_library();
+    #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+    builtin_glsl::register_uber_glsl_library();
 }
 
 /// Lazily registers Rune's precompiled offscreen layer-effects, backdrop-blur, and mipmap native
@@ -216,6 +227,8 @@ pub fn register_effects_metallib() {
     builtin_dxbc::register_effects_dxbc_library();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     builtin_spv::register_effects_spv_library();
+    #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+    builtin_glsl::register_effects_glsl_library();
 }
 
 /// Bridges an installed [`wgsl_hooks`] table into Rune's native Metal runtime WGSL->MSL compiler

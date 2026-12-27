@@ -11,8 +11,11 @@
 mod blake3;
 mod dxbc_fxc;
 mod dxbc_gen;
+mod glsl_gen;
 mod inventory;
 mod spirv_fix;
+#[path = "../../../crates/rune-render-core/src/wgsl_minify.rs"]
+pub(crate) mod wgsl_minify;
 #[cfg(test)]
 mod webgl_tests;
 
@@ -849,19 +852,21 @@ fn run() -> Result<(), String> {
     let mut check_only = false;
     let mut require_spirv_val = false;
     let mut dxbc_mode = false;
+    let mut glsl_mode = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check" => check_only = true,
             "--require-spirv-val" => require_spirv_val = true,
             "--dxbc" => dxbc_mode = true,
+            "--glsl" => glsl_mode = true,
             "--repo" => {
                 let val = args.next().ok_or("--repo requires a path argument")?;
                 repo_root = PathBuf::from(val);
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: shader-precompile [--repo <path>] [--dxbc] [--check] [--require-spirv-val]"
+                    "usage: shader-precompile [--repo <path>] [--dxbc | --glsl] [--check] [--require-spirv-val]"
                 );
                 return Ok(());
             }
@@ -869,6 +874,9 @@ fn run() -> Result<(), String> {
         }
     }
 
+    if glsl_mode {
+        return glsl_gen::run_glsl(&repo_root, check_only);
+    }
     let specs = inventory::load_inventory(&repo_root);
     if dxbc_mode {
         return dxbc_gen::run_dxbc(&repo_root, &specs, check_only);

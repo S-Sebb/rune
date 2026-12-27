@@ -120,10 +120,7 @@ fn check_webgl2_shader(
     Ok(outputs)
 }
 
-#[path = "../../../crates/rune-render-core/src/wgsl_minify.rs"]
-mod wgsl_minify;
-
-use wgsl_minify::minify as minify_wgsl;
+use crate::wgsl_minify::minify as minify_wgsl;
 #[test]
 fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
     let root = repo_root();

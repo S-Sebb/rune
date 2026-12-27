@@ -53,8 +53,8 @@ test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 test-gpu-noop = ["rune-gpu/test-gpu-noop"]
 # Exposes internal renderer modules and counters to `rune-render-fx` and `rune`'s unit test suite (`[dev-dependencies]` only).
 test-hooks = ["partial-damage", "rune-image/test-hooks", "rune-paint/test-hooks", "uber-shaders", "wgsl-compiler"]
-# Deprecated no-op alias (wasm32 uses direct WebGPU).
-webgl = []
+# Direct WebGL2 GPU backend on `wasm32` with offline-precompiled GLSL ES 3.00 shaders.
+webgl = ["rune-gpu/webgl"]
 # Deprecated no-op alias (Apple uses direct Metal).
 wgpu-metal-fallback = []
 

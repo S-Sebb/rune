@@ -543,7 +543,7 @@ fn device_error_hub(device: &crate::Device) -> Option<Arc<ErrorHub>> {
         metal => Some(device.error_hub()),
         dx12 => Some(Arc::clone(&device.0.error_hub)),
         vulkan => Some(Arc::clone(&device.0.shared.error_hub)),
-        webgpu => Some(Arc::clone(&device.inner.error_hub)),
+        webgpu => Some(device.error_hub()),
         noop => Some(Arc::clone(&device.inner.hub)),
     )
 }

@@ -362,6 +362,11 @@ impl core::hash::Hash for WebGpuDevice {
 }
 
 impl WebGpuDevice {
+    #[inline]
+    pub(crate) fn error_hub(&self) -> Arc<ErrorHub> {
+        Arc::clone(&self.inner.error_hub)
+    }
+
     fn new(
         raw: GpuDevice,
         queue: WebGpuQueue,
