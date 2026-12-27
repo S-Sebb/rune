@@ -204,15 +204,39 @@ impl PaintState {
                 .filter(|&i| !tree.node(i).vis.flight_in_place || is_launched(tree.node(i).id))
                 .map(|i| i as u32),
         );
+        let has_flying = !self.order_lifted.is_empty();
         if tree.has_raise {
             self.order_lifted.extend(tree.walk_nodes().filter(|(_, nd)| nd.vis_flags.raise()).map(|(i, _)| i as u32));
         }
-        rune_core::sort::sort_u32(&mut self.order_lifted);
-        self.order_lifted.dedup();
         self.lifted_anchors.clear();
         self.order_lifted_pos.clear();
         if !self.order_lifted.is_empty() || tree.has_above || tree.has_portal {
             self.order_lifted_pos.resize(n, 0);
+        }
+        if has_flying && self.order_lifted.len() > 1 {
+            // Order and deduplicate lifted roots in `walk_nodes()` order (present DFS pre-order,
+            // then exiting) rather than raw slot order so recycled slots keep document stacking.
+            let mut remaining = 0usize;
+            for &r in &self.order_lifted {
+                if self.order_lifted_pos[r as usize] == 0 {
+                    self.order_lifted_pos[r as usize] = u32::MAX;
+                    remaining += 1;
+                }
+            }
+            self.order_lifted.clear();
+            for (i, _) in tree.walk_nodes() {
+                if self.order_lifted_pos[i] == u32::MAX {
+                    self.order_lifted_pos[i] = 0;
+                    self.order_lifted.push(i as u32);
+                    remaining -= 1;
+                    if remaining == 0 { break; }
+                }
+            }
+            if remaining > 0 {
+                for p in &mut self.order_lifted_pos {
+                    if *p == u32::MAX { *p = 0; }
+                }
+            }
         }
         let mut next_pass = 1u32;
         for &r in &self.order_lifted {
