@@ -10,10 +10,15 @@ pub mod command;
 pub mod context;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
 pub mod pipeline;
+pub mod program_cache;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
 pub mod resources;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "webgl"))]
 pub mod surface;
+
+pub use program_cache::{
+    GlProgramCache, GlProgramKey, StaggeredWarmOp, filter_uncached_batch, plan_staggered_ops,
+};
 
 use crate::types::{
     AddressMode, BlendFactor, BlendOperation, CompareFunction, DeviceType, Face, FilterMode,

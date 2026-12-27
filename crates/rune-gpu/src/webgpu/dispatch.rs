@@ -34,7 +34,7 @@ use crate::webgl2::command::{
 use crate::webgl2::context::{GlAdapter, GlDevice, GlErrorScopeGuard, GlInstance};
 use crate::webgl2::pipeline::{
     GlBindGroup, GlBindGroupLayout, GlBoundResource, GlComputePipeline, GlPipelineLayout,
-    GlRenderPipeline, GlRenderPipelineSpec, GlShaderModule,
+    GlRenderPipeline, GlRenderPipelineSpec, GlShaderModule, GlStagedProgram,
 };
 use crate::webgl2::resources::{
     GlBuffer, GlBufferSlice, GlBufferView, GlBufferViewMut, GlExternalTexture, GlQuerySet,
@@ -268,7 +268,8 @@ impl Device {
         }
     }
 
-    /// WebGL2 `KHR_parallel_shader_compile` hooks used by `rune::platform::web::pipelines::warm_webgl2`.
+    /// WebGL2 `KHR_parallel_shader_compile` and staggered warm-up hooks used by
+    /// `rune::platform::web::pipelines::warm_webgl2`.
     #[doc(hidden)] #[must_use] pub fn webgl2_parallel_compile_supported(&self) -> bool {
         match self { Self::WebGl2(d) => d.parallel_compile_supported(), Self::WebGpu(_) => false }
     }
@@ -280,6 +281,25 @@ impl Device {
     }
     #[doc(hidden)] #[must_use] pub fn webgl2_poll_links(&self) -> (usize, Option<String>, bool) {
         match self { Self::WebGl2(d) => d.poll_links(), Self::WebGpu(_) => (0, None, false) }
+    }
+    #[doc(hidden)] pub fn webgl2_stage_program(
+        &self,
+        label: &str,
+        vs_wgsl: &str,
+        vs_entry: &str,
+        fs_wgsl: &str,
+        fs_entry: &str,
+    ) -> Result<Option<GlStagedProgram>, String> {
+        match self {
+            Self::WebGl2(d) => d.stage_program(label, vs_wgsl, vs_entry, fs_wgsl, fs_entry),
+            Self::WebGpu(_) => Ok(None),
+        }
+    }
+    #[doc(hidden)] #[must_use] pub fn webgl2_stage_srgb_present(&self) -> Option<GlStagedProgram> {
+        match self {
+            Self::WebGl2(d) => d.stage_srgb_present(),
+            Self::WebGpu(_) => None,
+        }
     }
 
     pub fn on_uncaptured_error(&self, handler: Arc<dyn UncapturedErrorHandler>) {

@@ -10,6 +10,35 @@ let last = '';
 const STRIP_MAX_W = 2048;
 const STRIP_MAX_BYTES = 2 * 1024 * 1024;
 
+// Minimum reference CSS px size for `measureText` so Linux Firefox / FreeType integer-pixel
+// hinting at small logical sizes (e.g. 12.5px, 14.5px, 22px) does not squeeze glyph advances
+// when bitmaps rasterize at fractional DPR (e.g. 1.25x).
+const MEASURE_MIN_PX = 64;
+const MEASURE_MAX_SCALE = 64;
+
+// Matches optional CSS font-style/variant/weight/stretch tokens immediately preceding `<size>px`
+// in a Canvas 2D font shorthand, stopping before `<font-family>` so quoted family names
+// containing `px` (e.g. `"My 10px Font"`) are never modified.
+const FONT_SIZE_PX_RE = /^((?:(?:italic|oblique|normal|small-caps|bold|bolder|lighter|ultra-condensed|extra-condensed|condensed|semi-condensed|semi-expanded|expanded|extra-expanded|ultra-expanded|\d+(?:\.\d+)?)\s+)*)(\d*\.?\d+)px(?=\s|\/|$)/i;
+
+function scaleFontForMeasure(font) {
+    if (typeof font !== 'string') return { font, scale: 1 };
+    const m = FONT_SIZE_PX_RE.exec(font);
+    if (!m) return { font, scale: 1 };
+    const size = Number(m[2]);
+    if (!Number.isFinite(size) || size <= 0 || size >= MEASURE_MIN_PX) {
+        return { font, scale: 1 };
+    }
+    const factor = Math.min(MEASURE_MAX_SCALE, Math.ceil(MEASURE_MIN_PX / size));
+    if (factor <= 1) return { font, scale: 1 };
+    const scaledSize = Number((size * factor).toPrecision(12));
+    const scale = scaledSize / size;
+    return {
+        font: `${m[1]}${scaledSize}px${font.slice(m[0].length)}`,
+        scale,
+    };
+}
+
 function createCanvas2d() {
     if (typeof globalThis.OffscreenCanvas === 'function') {
         try {
@@ -50,9 +79,10 @@ export function _resetCanvasForTests() {
 
 // The width of each prefix of `text` that ends at the UTF-16 offsets `ends`, in px.
 export function measurePrefixes(font, text, rtl, lang, ends) {
-    const c = setup(font, rtl, lang);
+    const { font: measureFont, scale } = scaleFontForMeasure(font);
+    const c = setup(measureFont, rtl, lang);
     if (!c) return new Float64Array(ends.length);
-    return Float64Array.from(ends, (end) => c.measureText(text.slice(0, end)).width);
+    return Float64Array.from(ends, (end) => c.measureText(text.slice(0, end)).width / scale);
 }
 
 // Above this grapheme count per word, measure prefixes linearly (whole word + unique isolated
@@ -64,7 +94,8 @@ const LONG_WORD_PREFIX_LIMIT = 64;
 // lengths relative to each span's `startUtf16`.
 export function measureRun(font, text, rtl, lang, spans, ends) {
     const out = new Float64Array(ends.length);
-    const c = setup(font, rtl, lang);
+    const { font: measureFont, scale } = scaleFontForMeasure(font);
+    const c = setup(measureFont, rtl, lang);
     if (!c || ends.length === 0) return out;
     let outIdx = 0;
     for (let s = 0; s + 2 < spans.length; s += 3) {
@@ -73,11 +104,11 @@ export function measureRun(font, text, rtl, lang, spans, ends) {
         if (count <= 0) continue;
         if (count <= LONG_WORD_PREFIX_LIMIT) {
             for (let k = 0; k < count; k++, outIdx++) {
-                out[outIdx] = c.measureText(text.slice(start, start + ends[outIdx])).width;
+                out[outIdx] = c.measureText(text.slice(start, start + ends[outIdx])).width / scale;
             }
             continue;
         }
-        const rawFull = c.measureText(text.slice(start, start + ends[outIdx + count - 1])).width;
+        const rawFull = c.measureText(text.slice(start, start + ends[outIdx + count - 1])).width / scale;
         const full = Number.isFinite(rawFull) && rawFull > 0 ? rawFull : 0;
         if (full === 0) {
             outIdx += count;
@@ -96,7 +127,7 @@ export function measureRun(font, text, rtl, lang, spans, ends) {
                 if (cached !== undefined) {
                     w = cached;
                 } else {
-                    const rw = c.measureText(seg).width;
+                    const rw = c.measureText(seg).width / scale;
                     w = Number.isFinite(rw) && rw > 0 ? rw : 0;
                     segWidths.set(seg, w);
                 }
@@ -108,9 +139,9 @@ export function measureRun(font, text, rtl, lang, spans, ends) {
         let acc = 0;
         let prevOut = 0;
         if (sum > 0) {
-            const scale = full / sum;
+            const ratio = full / sum;
             for (let k = 0; k < count; k++) {
-                acc += isolated[k] * scale;
+                acc += isolated[k] * ratio;
                 const val = Math.max(prevOut, Math.min(full, acc));
                 out[outIdx + k] = val;
                 prevOut = val;

@@ -1105,22 +1105,26 @@ fn prepare_draw(
     base_vertex: i32,
     first_instance: u32,
 ) -> bool {
-    let Some(prog) = &pipe.inner.program else {
+    let Some(cached_prog) = &pipe.inner.program else {
         return false;
     };
+    if cached_prog.deleted.get() {
+        return false;
+    }
+    let prog = &cached_prog.program;
     let gl = &ctx.gl;
 
     // Ensure deferred link (if any) has been finalized before binding, reporting any link errors.
-    if pipe.inner.linked.borrow().is_none() {
+    if cached_prog.linked.borrow().is_none() {
         let (_, link_err, _) = ctx.poll_deferred_links();
         if let Some(err) = link_err {
             ctx.error_hub.report_internal(err);
         }
     }
-    if pipe.inner.linked.borrow().is_none() {
+    if cached_prog.linked.borrow().is_none() {
         ctx.force_finalize_pending_link(prog);
     }
-    let linked_guard = pipe.inner.linked.borrow();
+    let linked_guard = cached_prog.linked.borrow();
     let Some(linked) = linked_guard.as_ref() else {
         return false;
     };

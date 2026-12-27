@@ -771,3 +771,95 @@ pub fn pipeline_cache_enabled() -> bool {
 pub fn choose_pipeline_cache(enabled: bool) -> bool {
     PIPELINE_CACHE_ENABLED.swap(enabled, std::sync::atomic::Ordering::AcqRel) != enabled
 }
+
+/// Built-in WGSL shader stage pair for staggered WebGL2 warm-up when
+/// `KHR_parallel_shader_compile` is unavailable (e.g. Linux Firefox / Zen Browser).
+#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct WebGlWarmProgramSpec {
+    pub label: &'static str,
+    pub wgsl: &'static str,
+    pub vs_entry: &'static str,
+    pub fs_entry: &'static str,
+    pub required: bool,
+}
+
+/// Core WebGL2 shader programs required by `Renderer::try_new` and Frame 1 (`primary`, optional
+/// `fallback` Classic uber when Windfoil is primary, plus auxiliary compact glyph shaders).
+#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+#[doc(hidden)]
+pub struct WebGlWarmPlan {
+    pub primary: WebGlWarmProgramSpec,
+    pub fallback: Option<WebGlWarmProgramSpec>,
+    pub aux: Vec<WebGlWarmProgramSpec>,
+}
+
+/// Returns the core WebGL2 shader programs to stagger-compile into `GlContext::program_cache`
+/// before `Renderer::try_new`, registering the uber GLSL archive when `uber-shaders` is enabled.
+#[cfg(all(target_arch = "wasm32", feature = "webgl"))]
+#[doc(hidden)]
+pub fn webgl_core_warm_plan(device: &rune_gpu::Device) -> WebGlWarmPlan {
+    #[cfg(feature = "uber-shaders")]
+    {
+        rune_gpu::register_uber_shader_library();
+        let mut aux = Vec::new();
+        if crate::draw::compact_glyph::supports_compact_glyphs(device) {
+            aux.push(WebGlWarmProgramSpec {
+                label: "glyph_compact",
+                wgsl: super::uber_wgsl::glyph_compact(),
+                vs_entry: "vs_glyph_compact",
+                fs_entry: "fs_glyph_compact",
+                required: false,
+            });
+            aux.push(WebGlWarmProgramSpec {
+                label: "glyph_compact_unfaded",
+                wgsl: super::uber_wgsl::glyph_compact_unfaded(),
+                vs_entry: "vs_glyph_compact_unfaded",
+                fs_entry: "fs_glyph_compact_unfaded",
+                required: false,
+            });
+        }
+        WebGlWarmPlan {
+            primary: WebGlWarmProgramSpec {
+                label: "uber (windfoil)",
+                wgsl: variant::windfoil_wgsl(),
+                vs_entry: "vs",
+                fs_entry: "fs",
+                required: true,
+            },
+            fallback: Some(WebGlWarmProgramSpec {
+                label: "uber (classic)",
+                wgsl: metallib::uber_wgsl(),
+                vs_entry: "vs",
+                fs_entry: "fs",
+                required: true,
+            }),
+            aux,
+        }
+    }
+    #[cfg(not(feature = "uber-shaders"))]
+    {
+        let mut aux = Vec::new();
+        if crate::draw::compact_glyph::supports_compact_glyphs(device) {
+            aux.push(WebGlWarmProgramSpec {
+                label: "glyph_compact_unfaded",
+                wgsl: super::uber_wgsl::glyph_compact_unfaded(),
+                vs_entry: "vs_glyph_compact_unfaded",
+                fs_entry: "fs_glyph_compact_unfaded",
+                required: true,
+            });
+        }
+        WebGlWarmPlan {
+            primary: WebGlWarmProgramSpec {
+                label: "rect_fast",
+                wgsl: super::uber_wgsl::rect_fast(),
+                vs_entry: "vs",
+                fs_entry: "fs",
+                required: true,
+            },
+            fallback: None,
+            aux,
+        }
+    }
+}

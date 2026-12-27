@@ -26,13 +26,88 @@ use crate::types::{
 use crate::webgpu::device::UncapturedErrorHandler;
 use crate::webgpu::next_device_identity;
 
-use super::pipeline::{GlLinkedBindings, resolve_linked_bindings};
+use super::pipeline::{GlLinkedBindings, GlStagedProgram, resolve_linked_bindings};
+use super::program_cache::{GlProgramCache, GlProgramKey};
 use super::resources::{GlQueue, GlQueueInner};
 use super::surface::GlSurface;
 use super::{clamp_webgl2_limits, classify_webgl2_renderer, gl_const};
 
+pub(crate) const SRGB_PRESENT_VS: &str = "#version 300 es\n\
+    void main() {\n\
+        vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);\n\
+        gl_Position = vec4(p, 0.0, 1.0);\n\
+    }\n";
+
+pub(crate) const SRGB_PRESENT_FS: &str = "#version 300 es\n\
+    precision highp float;\n\
+    precision highp sampler2D;\n\
+    uniform sampler2D present_tex;\n\
+    uniform float force_opaque;\n\
+    out vec4 frag_color;\n\
+    vec3 lin_to_srgb(vec3 c) {\n\
+        vec3 cl = clamp(c, 0.0, 1.0);\n\
+        vec3 lo = cl * 12.92;\n\
+        vec3 hi = 1.055 * pow(cl, vec3(1.0 / 2.4)) - 0.055;\n\
+        return mix(lo, hi, step(vec3(0.0031308), cl));\n\
+    }\n\
+    void main() {\n\
+        ivec2 sz = textureSize(present_tex, 0);\n\
+        ivec2 tc = ivec2(int(gl_FragCoord.x), sz.y - 1 - int(gl_FragCoord.y));\n\
+        vec4 lin = texelFetch(present_tex, tc, 0);\n\
+        float a = clamp(lin.a, 0.0, 1.0);\n\
+        vec3 straight = a > 0.0 ? (lin.rgb / a) : vec3(0.0);\n\
+        vec3 srgb_premul = lin_to_srgb(straight) * a;\n\
+        frag_color = vec4(srgb_premul, mix(a, 1.0, force_opaque));\n\
+    }\n";
+
+/// Shared compiled/linked `WebGlProgram` cached in [`GlContext::program_cache`] by
+/// `(vs_hash, fs_hash)` so pipelines sharing GLSL sources (e.g. Windfoil uber across
+/// `Rgba8UnormSrgb`, `Rgba8Unorm`, `PlusLighter`, and `FillPass`'s `R8Unorm`, or pre-warmed
+/// programs reused by `Renderer::try_new`) never compile or link a shader program twice.
+///
+/// Holds a cloned `WebGl2RenderingContext` handle (not `Rc<GlContext>`) so there is no reference
+/// cycle; `deleted` guards against double `deleteProgram` between `GlContext::destroy_resources`
+/// and `Drop`.
+pub(crate) struct GlCachedProgram {
+    pub(crate) key: GlProgramKey,
+    gl: Gl,
+    pub(crate) program: WebGlProgram,
+    pub(crate) linked: Rc<RefCell<Option<GlLinkedBindings>>>,
+    pub(crate) deleted: Cell<bool>,
+}
+
+impl GlCachedProgram {
+    pub(crate) fn new(
+        key: GlProgramKey,
+        gl: Gl,
+        program: WebGlProgram,
+        linked: Rc<RefCell<Option<GlLinkedBindings>>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            key,
+            gl,
+            program,
+            linked,
+            deleted: Cell::new(false),
+        })
+    }
+
+    pub(crate) fn delete_once(&self) {
+        if !self.deleted.replace(true) {
+            self.gl.delete_program(Some(&self.program));
+        }
+    }
+}
+
+impl Drop for GlCachedProgram {
+    fn drop(&mut self) {
+        self.delete_once();
+    }
+}
+
 /// Pending `KHR_parallel_shader_compile` program link tracked by [`GlContext`].
 pub(crate) struct PendingLink {
+    pub(crate) key: GlProgramKey,
     pub(crate) program: WebGlProgram,
     pub(crate) vs_shader: WebGlShader,
     pub(crate) fs_shader: WebGlShader,
@@ -79,6 +154,7 @@ pub(crate) struct GlContext {
     pub(crate) temp_draw_fbo: Option<WebGlFramebuffer>,
     pub(crate) srgb_present_program: RefCell<Option<WebGlProgram>>,
     pub(crate) srgb_present_opaque_loc: RefCell<Option<WebGlUniformLocation>>,
+    pub(crate) program_cache: RefCell<GlProgramCache<Rc<GlCachedProgram>>>,
     pub(crate) fbo_cache: RefCell<HashMap<FboKey, WebGlFramebuffer>>,
     pub(crate) active_attrib_mask: Cell<u32>,
     pub(crate) active_tex_units: Cell<u32>,
@@ -130,6 +206,7 @@ impl GlContext {
             temp_draw_fbo,
             srgb_present_program: RefCell::new(None),
             srgb_present_opaque_loc: RefCell::new(None),
+            program_cache: RefCell::new(GlProgramCache::new()),
             fbo_cache: RefCell::new(HashMap::new()),
             active_attrib_mask: Cell::new(0),
             active_tex_units: Cell::new(0),
@@ -245,6 +322,9 @@ impl GlContext {
                     *item.target_slot.borrow_mut() = Some(bindings);
                 }
                 Err(err) => {
+                    self.program_cache
+                        .borrow_mut()
+                        .remove_if(&item.key, |cached| cached.program == item.program);
                     if first_error.is_none() {
                         first_error = Some(err);
                     }
@@ -283,9 +363,29 @@ impl GlContext {
                 *item.target_slot.borrow_mut() = Some(bindings);
             }
             Err(err) => {
+                self.program_cache
+                    .borrow_mut()
+                    .remove_if(&item.key, |cached| cached.program == item.program);
                 self.error_hub.report_internal(err);
             }
         }
+    }
+
+    pub(crate) fn install_srgb_present_program(
+        &self,
+        prog: WebGlProgram,
+    ) -> (WebGlProgram, Option<WebGlUniformLocation>) {
+        if let Some(loc) = self.gl.get_uniform_location(&prog, "present_tex") {
+            self.gl.use_program(Some(&prog));
+            self.gl.uniform1i(Some(&loc), 0);
+            self.gl.use_program(None);
+        }
+        let opaque_loc = self.gl.get_uniform_location(&prog, "force_opaque");
+        if let Some(old) = self.srgb_present_program.borrow_mut().replace(prog.clone()) {
+            self.gl.delete_program(Some(&old));
+        }
+        *self.srgb_present_opaque_loc.borrow_mut() = opaque_loc.clone();
+        (prog, opaque_loc)
     }
 
     pub(crate) fn ensure_srgb_present_program(
@@ -294,33 +394,7 @@ impl GlContext {
         if let Some(prog) = self.srgb_present_program.borrow().as_ref() {
             return Some((prog.clone(), self.srgb_present_opaque_loc.borrow().clone()));
         }
-        const VS: &str = "#version 300 es\n\
-            void main() {\n\
-                vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);\n\
-                gl_Position = vec4(p, 0.0, 1.0);\n\
-            }\n";
-        const FS: &str = "#version 300 es\n\
-            precision highp float;\n\
-            precision highp sampler2D;\n\
-            uniform sampler2D present_tex;\n\
-            uniform float force_opaque;\n\
-            out vec4 frag_color;\n\
-            vec3 lin_to_srgb(vec3 c) {\n\
-                vec3 cl = clamp(c, 0.0, 1.0);\n\
-                vec3 lo = cl * 12.92;\n\
-                vec3 hi = 1.055 * pow(cl, vec3(1.0 / 2.4)) - 0.055;\n\
-                return mix(lo, hi, step(vec3(0.0031308), cl));\n\
-            }\n\
-            void main() {\n\
-                ivec2 sz = textureSize(present_tex, 0);\n\
-                ivec2 tc = ivec2(int(gl_FragCoord.x), sz.y - 1 - int(gl_FragCoord.y));\n\
-                vec4 lin = texelFetch(present_tex, tc, 0);\n\
-                float a = clamp(lin.a, 0.0, 1.0);\n\
-                vec3 straight = a > 0.0 ? (lin.rgb / a) : vec3(0.0);\n\
-                vec3 srgb_premul = lin_to_srgb(straight) * a;\n\
-                frag_color = vec4(srgb_premul, mix(a, 1.0, force_opaque));\n\
-            }\n";
-        let prog = match compile_simple_program(&self.gl, VS, FS) {
+        let prog = match compile_simple_program(&self.gl, SRGB_PRESENT_VS, SRGB_PRESENT_FS) {
             Ok(p) => p,
             Err(err) => {
                 self.error_hub
@@ -328,15 +402,7 @@ impl GlContext {
                 return None;
             }
         };
-        if let Some(loc) = self.gl.get_uniform_location(&prog, "present_tex") {
-            self.gl.use_program(Some(&prog));
-            self.gl.uniform1i(Some(&loc), 0);
-            self.gl.use_program(None);
-        }
-        let opaque_loc = self.gl.get_uniform_location(&prog, "force_opaque");
-        *self.srgb_present_program.borrow_mut() = Some(prog.clone());
-        *self.srgb_present_opaque_loc.borrow_mut() = opaque_loc.clone();
-        Some((prog, opaque_loc))
+        Some(self.install_srgb_present_program(prog))
     }
 
     pub(crate) fn destroy_resources(&self) {
@@ -348,6 +414,9 @@ impl GlContext {
         for p in core::mem::take(&mut *self.pending_links.borrow_mut()) {
             self.gl.delete_shader(Some(&p.vs_shader));
             self.gl.delete_shader(Some(&p.fs_shader));
+        }
+        for (_, cached) in self.program_cache.borrow_mut().drain() {
+            cached.delete_once();
         }
         for (_, fbo) in self.fbo_cache.borrow_mut().drain() {
             self.gl.delete_framebuffer(Some(&fbo));
@@ -737,6 +806,33 @@ impl GlDevice {
     pub fn set_defer_links(&self, defer: bool) { self.ctx.defer_links.set(defer); }
     #[must_use] pub fn pending_links(&self) -> usize { self.ctx.pending_links.borrow().len() }
     #[must_use] pub fn poll_links(&self) -> (usize, Option<String>, bool) { self.ctx.poll_deferred_links() }
+
+    /// Prepares a single built-in GLSL ES 3.00 shader program for staggered per-turn compilation
+    /// and caching in `GlContext::program_cache`. Returns `Ok(None)` when already cached.
+    pub fn stage_program(
+        &self,
+        label: &str,
+        vs_wgsl: &str,
+        vs_entry: &str,
+        fs_wgsl: &str,
+        fs_entry: &str,
+    ) -> Result<Option<GlStagedProgram>, String> {
+        GlStagedProgram::from_builtin_wgsl(
+            Rc::clone(&self.ctx),
+            label,
+            vs_wgsl,
+            vs_entry,
+            fs_wgsl,
+            fs_entry,
+        )
+    }
+
+    /// Prepares the built-in `srgb_present` WebGL2 blit shader for staggered per-turn compilation.
+    /// Returns `None` when already resident in `GlContext`.
+    #[must_use]
+    pub fn stage_srgb_present(&self) -> Option<GlStagedProgram> {
+        GlStagedProgram::srgb_present(Rc::clone(&self.ctx))
+    }
 
     #[must_use]
     pub fn import_external_texture_js(

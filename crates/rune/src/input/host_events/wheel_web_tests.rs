@@ -921,3 +921,63 @@ fn web_dom_delta_line_scales_by_browser_line_height_and_preserves_pixel_page_and
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     assert_eq!(crate::runtime::LINE_POINTS, 40.0);
 }
+
+#[test]
+fn web_linux_wayland_fractional_125_notched_wheel_eases_for_chrome_and_firefox() {
+    let plain = Mods::default();
+
+    // Linux Chrome/Chromium Wayland DOM_DELTA_PIXEL notches at 1.25x OS HiDPI (100% browser zoom,
+    // wdy = -120) and at 125% browser zoom (1x OS, wdy = -96) across GTK 53/53.33 px, 100 px, and
+    // 120 px step sizes all classify as discrete notches (`notch = true, !precise, ticks = -1`).
+    let chrome_cases = [
+        (53.0_f32, -120.0_f32),
+        (160.0 / 3.0, -120.0),
+        (100.0, -120.0),
+        (120.0, -120.0),
+        (53.0 / 1.25, -96.0),
+        ((160.0 / 3.0) / 1.25, -96.0),
+        (100.0 / 1.25, -96.0),
+        (120.0 / 1.25, -96.0),
+    ];
+    for (dy, wdy) in chrome_cases {
+        let input = web_px_input(0.0, dy, Some(0.0), Some(wdy), 1.25, plain, false);
+        assert!(
+            input.notch && !input.precise && input.ticks == Some(-1.0) && input.ticks_x == Some(0.0),
+            "Linux Wayland 1.25x Chrome notch must ease: dy={dy}, wdy={wdy}: {input:?}",
+        );
+        let mut rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.25));
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 100.0);
+        assert_eq!(web_wheel(rt.core_mut(), input, false, false), (true, Some(true)));
+        assert!(rt.frame(DT), "Chrome 1.25x notch (dy={dy}) must start WheelEase");
+        let mid = scroll_offset(&rt, "board").0;
+        assert!(mid > 0.0 && mid < f64::from(dy), "expected mid-glide in (0, {dy}), got {mid}");
+        assert!(settle_frames(&mut rt, 60));
+        // Scroll settles onto the nearest 1.25x device pixel (`round(dy * 1.25) / 1.25`).
+        let snapped = (f64::from(dy) * 1.25).round() / 1.25;
+        let landed = scroll_offset(&rt, "board").0;
+        assert!(
+            (landed - snapped).abs() < 1e-2,
+            "expected landed offset ~{snapped} (dy={dy}) at 1.25x, got {landed}",
+        );
+    }
+
+    // Linux Firefox/Zen Wayland DOM_DELTA_LINE (±3 lines) at scale = 1.25 routes cleanly to
+    // `notch = true, !precise, ticks = ±3` and glides smoothly.
+    let ff_down = web_mouse_wheel_input(
+        MouseScrollDelta::LineDelta(0.0, -3.0),
+        GesturePhase::Moved,
+        1.25,
+        plain,
+        false,
+        20.0,
+    );
+    assert!(ff_down.notch && !ff_down.precise && ff_down.ticks == Some(-3.0) && ff_down.ticks_x == Some(0.0));
+    let mut ff_rt = Runtime::new((), board_view, (200.0, 200.0), Env::new(true, 1.25));
+    ff_rt.frame(0.0);
+    ff_rt.pointer_move(100.0, 100.0);
+    assert_eq!(web_wheel(ff_rt.core_mut(), ff_down, false, false), (true, Some(true)));
+    assert!(ff_rt.frame(DT), "Firefox 1.25x DOM_DELTA_LINE must start WheelEase");
+    assert!(settle_frames(&mut ff_rt, 60));
+    assert!((scroll_offset(&ff_rt, "board").0 - 60.0).abs() < 1e-2);
+}

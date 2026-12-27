@@ -395,16 +395,19 @@ pub(super) fn warm_effects_after_core(
     }
 }
 
-/// Result of preparing a WebGL2 `Renderer` with `KHR_parallel_shader_compile`.
+/// Result of preparing a WebGL2 `Renderer` asynchronously (via `KHR_parallel_shader_compile`
+/// when available, or staggered per-stage macrotask warm-up into `GlContext::program_cache`
+/// otherwise so browsers like Linux Firefox / Zen never freeze for all shaders at once).
 #[cfg(feature = "webgl")]
 pub(super) enum WebGlWarm {
-    /// Extension unavailable: caller should create the renderer synchronously in `gpu_side`.
+    /// Fallback arm retained for callers that fall back to synchronous `gpu_side` creation.
+    #[allow(dead_code)]
     Unsupported,
-    /// Deferred links completed and verified; hand this renderer directly into `gpu_side`.
+    /// Shaders compiled, linked, and verified; hand this renderer directly into `gpu_side`.
     Ready(Renderer),
     /// Context lost, last-resort shader rejected, or compilation timed out.
     Failed(String),
-    /// Page quit while deferred links were polling.
+    /// Page quit while shader warm-up was in progress.
     Aborted,
 }
 
@@ -465,8 +468,269 @@ fn build_deferred(
     }
 }
 
-/// Compiles and links the real WebGL2 `Renderer` for `format` without blocking the browser main
-/// thread when `KHR_parallel_shader_compile` is supported.
+/// Brief macrotask pause after submitting staggered `compileShader` + `linkProgram` calls so
+/// `CpuPainter` paints a frame and Firefox's GPU process / Mesa background shader threads compile
+/// in parallel before the first `LINK_STATUS` readback.
+#[cfg(feature = "webgl")]
+const STAGGER_LINK_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// Staggered WebGL2 warm-up used when `KHR_parallel_shader_compile` is unavailable (e.g. Linux
+/// Firefox / Zen Browser): submits every core program's `compileShader(VS)`, `compileShader(FS)`,
+/// and `linkProgram` one stage per `yield_turn().await`, pauses one frame for background GPU
+/// process / driver compilation, then finalizes `LINK_STATUS` one program per `yield_turn().await`
+/// into `GlContext::program_cache`. Final `Renderer::try_new` + `prewarm_compact_glyph_pipeline`
+/// then hit cached linked programs in < 2 ms with zero double-compilation.
+#[cfg(feature = "webgl")]
+async fn warm_webgl2_staggered(
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+    quitting: &std::sync::atomic::AtomicBool,
+) -> WebGlWarm {
+    use std::sync::atomic::Ordering;
+    use rune_gpu::webgl2::{GlProgramKey, StaggeredWarmOp, plan_staggered_ops};
+
+    super::yield_turn().await;
+    if quitting.load(Ordering::Acquire) {
+        return WebGlWarm::Aborted;
+    }
+    if device.is_lost() {
+        return WebGlWarm::Failed("WebGL2 context lost before shader warm-up".into());
+    }
+
+    let plan = crate::render::pipelines::webgl_core_warm_plan(device);
+
+    enum SlotRole {
+        PrimaryUber,
+        Aux { required: bool },
+        SrgbPresent,
+    }
+    struct Slot {
+        role: SlotRole,
+        staged: Option<rune_gpu::webgl2::pipeline::GlStagedProgram>,
+    }
+
+    let mut slots: Vec<Slot> = Vec::with_capacity(plan.aux.len() + 2);
+    let mut seen_keys: Vec<GlProgramKey> = Vec::new();
+    let mut push_unique = |role: SlotRole, staged: rune_gpu::webgl2::pipeline::GlStagedProgram| {
+        let key = staged.key();
+        if !seen_keys.contains(&key) {
+            seen_keys.push(key);
+            slots.push(Slot { role, staged: Some(staged) });
+        }
+    };
+
+    let mut need_classic_fallback = false;
+    match device.webgl2_stage_program(
+        plan.primary.label,
+        plan.primary.wgsl,
+        plan.primary.vs_entry,
+        plan.primary.wgsl,
+        plan.primary.fs_entry,
+    ) {
+        Ok(Some(staged)) => push_unique(SlotRole::PrimaryUber, staged),
+        Ok(None) => {}
+        Err(err) => {
+            if plan.fallback.is_some() {
+                need_classic_fallback = true;
+            } else {
+                return WebGlWarm::Failed(err);
+            }
+        }
+    }
+
+    let mut compact_failed = false;
+    for aux in &plan.aux {
+        match device.webgl2_stage_program(
+            aux.label,
+            aux.wgsl,
+            aux.vs_entry,
+            aux.wgsl,
+            aux.fs_entry,
+        ) {
+            Ok(Some(staged)) => push_unique(SlotRole::Aux { required: aux.required }, staged),
+            Ok(None) => {}
+            Err(err) => {
+                if aux.required {
+                    return WebGlWarm::Failed(err);
+                }
+                compact_failed = true;
+            }
+        }
+    }
+    if format.is_srgb()
+        && let Some(staged) = device.webgl2_stage_srgb_present()
+    {
+        push_unique(SlotRole::SrgbPresent, staged);
+    }
+
+    let ops = plan_staggered_ops(slots.len());
+    for op in ops {
+        if quitting.load(Ordering::Acquire) {
+            return WebGlWarm::Aborted;
+        }
+        if device.is_lost() {
+            return WebGlWarm::Failed("WebGL2 context lost while compiling shaders".into());
+        }
+        match op {
+            StaggeredWarmOp::CompileVs(idx) => {
+                if let Some(staged) = slots[idx].staged.as_mut()
+                    && let Err(err) = staged.compile_vs()
+                {
+                    slots[idx].staged = None;
+                    match slots[idx].role {
+                        SlotRole::PrimaryUber if plan.fallback.is_some() => {
+                            need_classic_fallback = true;
+                        }
+                        SlotRole::Aux { required: false } => compact_failed = true,
+                        _ => return WebGlWarm::Failed(err),
+                    }
+                }
+                super::yield_turn().await;
+            }
+            StaggeredWarmOp::CompileFs(idx) => {
+                if let Some(staged) = slots[idx].staged.as_mut()
+                    && let Err(err) = staged.compile_fs()
+                {
+                    slots[idx].staged = None;
+                    match slots[idx].role {
+                        SlotRole::PrimaryUber if plan.fallback.is_some() => {
+                            need_classic_fallback = true;
+                        }
+                        SlotRole::Aux { required: false } => compact_failed = true,
+                        _ => return WebGlWarm::Failed(err),
+                    }
+                }
+                super::yield_turn().await;
+            }
+            StaggeredWarmOp::Link(idx) => {
+                if let Some(staged) = slots[idx].staged.as_mut()
+                    && let Err(err) = staged.link()
+                {
+                    slots[idx].staged = None;
+                    match slots[idx].role {
+                        SlotRole::PrimaryUber if plan.fallback.is_some() => {
+                            need_classic_fallback = true;
+                        }
+                        SlotRole::Aux { required: false } => compact_failed = true,
+                        _ => return WebGlWarm::Failed(err),
+                    }
+                }
+                super::yield_turn().await;
+            }
+            StaggeredWarmOp::Settle => {
+                super::sleep_turn(STAGGER_LINK_SETTLE_DELAY).await;
+            }
+            StaggeredWarmOp::Finalize(idx) => {
+                if let Some(staged) = slots[idx].staged.take()
+                    && let Err(err) = staged.finalize()
+                {
+                    match slots[idx].role {
+                        SlotRole::PrimaryUber if plan.fallback.is_some() => {
+                            need_classic_fallback = true;
+                        }
+                        SlotRole::Aux { required: false } => compact_failed = true,
+                        SlotRole::PrimaryUber => {
+                            return WebGlWarm::Failed(format!(
+                                "the GPU rejected Rune's shader: {err}"
+                            ));
+                        }
+                        SlotRole::Aux { required: true } | SlotRole::SrgbPresent => {
+                            return WebGlWarm::Failed(err);
+                        }
+                    }
+                }
+                super::yield_turn().await;
+            }
+        }
+    }
+    drop(slots);
+
+    if quitting.load(Ordering::Acquire) {
+        return WebGlWarm::Aborted;
+    }
+
+    if need_classic_fallback {
+        let Some(classic) = plan.fallback else {
+            return WebGlWarm::Failed("the GPU rejected Rune's shader".into());
+        };
+        let msg = "WebGL2 rejected Windfoil shader; falling back to Classic";
+        web_sys::console::warn_1(&format!("rune: {msg}").into());
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ShaderTextFallback,
+            None,
+            msg,
+        );
+        match device.webgl2_stage_program(
+            classic.label,
+            classic.wgsl,
+            classic.vs_entry,
+            classic.wgsl,
+            classic.fs_entry,
+        ) {
+            Ok(Some(mut staged)) => {
+                if let Err(err) = staged.compile_vs() {
+                    return WebGlWarm::Failed(format!("the GPU rejected Rune's shader: {err}"));
+                }
+                super::yield_turn().await;
+                if quitting.load(Ordering::Acquire) {
+                    return WebGlWarm::Aborted;
+                }
+                if let Err(err) = staged.compile_fs() {
+                    return WebGlWarm::Failed(format!("the GPU rejected Rune's shader: {err}"));
+                }
+                super::yield_turn().await;
+                if quitting.load(Ordering::Acquire) {
+                    return WebGlWarm::Aborted;
+                }
+                if let Err(err) = staged.link() {
+                    return WebGlWarm::Failed(format!("the GPU rejected Rune's shader: {err}"));
+                }
+                super::sleep_turn(STAGGER_LINK_SETTLE_DELAY).await;
+                if quitting.load(Ordering::Acquire) {
+                    return WebGlWarm::Aborted;
+                }
+                if let Err(err) = staged.finalize() {
+                    return WebGlWarm::Failed(format!("the GPU rejected Rune's shader: {err}"));
+                }
+                super::yield_turn().await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return WebGlWarm::Failed(format!("the GPU rejected Rune's shader: {err}"));
+            }
+        }
+    }
+
+    if quitting.load(Ordering::Acquire) {
+        return WebGlWarm::Aborted;
+    }
+
+    let built = if need_classic_fallback {
+        Renderer::try_new_classic(device, format).map(|mut r| {
+            r.mark_windfoil_unavailable();
+            r
+        })
+    } else {
+        Renderer::try_new(device, format)
+    };
+    let mut renderer = match built {
+        Ok(r) => r,
+        Err(reason) => return WebGlWarm::Failed(reason),
+    };
+    if compact_failed {
+        renderer.core.mark_compact_glyphs_failed();
+    } else {
+        renderer.core.prewarm_compact_glyph_pipeline(device);
+    }
+    crate::marks::mark("web.gpu.warmed");
+    WebGlWarm::Ready(renderer)
+}
+
+/// Compiles and links the real WebGL2 `Renderer` for `format` without freezing the browser main
+/// thread: uses `KHR_parallel_shader_compile` deferred polling when exposed, or staggered
+/// per-stage macrotask warm-up into `GlContext::program_cache` otherwise.
 #[cfg(feature = "webgl")]
 pub(super) async fn warm_webgl2(
     device: &rune_gpu::Device,
@@ -478,7 +742,7 @@ pub(super) async fn warm_webgl2(
     use crate::time::Instant;
 
     if !supports_parallel_compile(device) {
-        return WebGlWarm::Unsupported;
+        return warm_webgl2_staggered(device, format, quitting).await;
     }
     // Separate shader submission from `request_device` so the browser can paint and handle input.
     super::yield_turn().await;
