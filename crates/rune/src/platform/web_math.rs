@@ -693,25 +693,22 @@ pub(crate) fn web_autoscroll_enabled_from_hint(hint: &str) -> bool {
 }
 
 /// Default CSS pixels per `WheelEvent.DOM_DELTA_LINE` unit (matches `LINE_POINTS` on `wasm32`:
-/// Firefox/Zen `deltaY = 3` per notch -> `3 * 34.0 = 102 CSS px`, matching Chromium's `100 px`
-/// `DOM_DELTA_PIXEL` and native browser scroll distance).
-pub(crate) const WEB_WHEEL_LINE_DEFAULT: f32 = 34.0;
-/// Standard browser 16 px `line-height: normal` CSS baseline (~19–20 CSS px) from which measured
-/// `wheelLineHeight()` values scale proportionally into [`WEB_WHEEL_LINE_DEFAULT`].
-pub(crate) const WEB_WHEEL_LINE_BASELINE_PX: f32 = 20.0;
+/// `~19–20 CSS px` matches browser CSS `line-height: normal`, so Linux Firefox/Zen 6-line notches
+/// land near `~115–120 CSS px` and standard 3-line notches match native browser HTML scroll at
+/// `~60 CSS px`).
+pub(crate) const WEB_WHEEL_LINE_DEFAULT: f32 = 20.0;
 pub(crate) const WEB_WHEEL_LINE_MIN: f32 = 8.0;
 pub(crate) const WEB_WHEEL_LINE_MAX: f32 = 128.0;
 
-/// Sanitizes and scales a measured browser CSS line height for `DOM_DELTA_LINE`: non-finite or
-/// non-positive readings fall back to [`WEB_WHEEL_LINE_DEFAULT`]; positive finite readings scale
-/// proportionally from [`WEB_WHEEL_LINE_BASELINE_PX`] (`measured * (34.0 / 20.0)`) and clamp to
-/// `[WEB_WHEEL_LINE_MIN, WEB_WHEEL_LINE_MAX]` so standard ~19–20 px defaults yield ~32–34 CSS px
-/// per line (~97–102 px per 3-line notch) while accessibility font scaling (e.g. 20 px -> 28 px)
-/// scales wheel distance proportionally.
+/// Sanitizes a measured browser CSS line height for `DOM_DELTA_LINE`: non-finite or non-positive
+/// readings fall back to [`WEB_WHEEL_LINE_DEFAULT`]; positive finite readings clamp directly to
+/// `[WEB_WHEEL_LINE_MIN, WEB_WHEEL_LINE_MAX]` so `~19–20 CSS px` defaults match browser CSS
+/// `line-height: normal` (Linux Firefox/Zen 6-line notches land near `~115–120 CSS px` and
+/// standard 3-line notches match native browser HTML scroll at `~60 CSS px`) while accessibility
+/// font scaling (e.g. 20 px -> 28 px) scales wheel distance proportionally.
 pub(crate) fn sanitize_web_wheel_line(measured_px: f32) -> f32 {
     if measured_px.is_finite() && measured_px > 0.0 {
-        let scaled = measured_px * (WEB_WHEEL_LINE_DEFAULT / WEB_WHEEL_LINE_BASELINE_PX);
-        scaled.clamp(WEB_WHEEL_LINE_MIN, WEB_WHEEL_LINE_MAX)
+        measured_px.clamp(WEB_WHEEL_LINE_MIN, WEB_WHEEL_LINE_MAX)
     } else {
         WEB_WHEEL_LINE_DEFAULT
     }

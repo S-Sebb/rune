@@ -63,13 +63,13 @@ use lock::{GestureKind, MOMENTUM_GAP, PHASED_IDLE, WHEEL_IDLE, WheelPhase, Wheel
 
 // Chromium 152: ui/events/event.cc (kWheelDelta on Linux), ui/events/x/events_x_utils.cc
 // (XI2 scroll increments), ui/events/cocoa/cocoa_event_utils.h (kScrollbarPixelsPerCocoaTick),
-// and on web `DOM_DELTA_LINE` (e.g. Firefox/Zen `deltaY = 3` per notch) uses 34.0 CSS px/line
-// (`3 * 34.0 = 102 CSS px`, matching Chromium's 100 px `DOM_DELTA_PIXEL` and native browser scroll).
+// and browser CSS `line-height: normal` (~19–20 CSS px) on web `DOM_DELTA_LINE` (so Linux
+// Firefox/Zen 6-line notches land near ~115–120 CSS px and 3-line notches match ~60 CSS px).
 #[cfg(any(not(target_os = "windows"), any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub const LINE_POINTS: f32 = if cfg!(target_os = "linux") {
     120.0
 } else if cfg!(target_arch = "wasm32") {
-    34.0
+    20.0
 } else {
     40.0
 };
